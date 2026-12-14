@@ -100,13 +100,23 @@ You can also configure via environment variables (which override `config.json`):
 
 ### 3. Install the AutoHotkey Library
 
-Run `install_lib.bat`:
+Choose either a **Standard Install** or an **Editable (Experimental / Dev) Install**:
 
-```bat
-install_lib.bat
-```
+- **Standard Install** (copies `Agent.ahk` into your AutoHotkey `Lib` folder):
+  ```bat
+  install_lib.bat
+  ```
+- **Editable / Experimental Install** (similar to `pip install -e .` — live edits to this repo apply immediately without re-installing and without needing Admin rights):
+  ```bat
+  install_lib_editable.bat
+  ```
+  *(Equivalent to `install_lib.bat -e` or `install_lib.bat --editable`.)*
 
-This copies `ahk\Agent.ahk` into `%USERPROFILE%\Documents\AutoHotkey\Lib\Agent.ahk` and writes `AgentHotkey.ini` next to it so AutoHotkey v1.1 auto-includes `Agent(...)` in any script on your machine and knows where to launch the daemon from.
+  In editable mode, `%USERPROFILE%\Documents\AutoHotkey\Lib\Agent.ahk` is written as a lightweight `#Include <repo>\ahk\Agent.ahk` shim:
+  - Changes to `ahk\Agent.ahk` take effect **immediately** on the next script run.
+  - Changes to Python files under `agenthotkey\` take effect as soon as the local daemon restarts (e.g., after calling `Agent_StopDaemon()` or restarting `run_daemon.bat`).
+
+Both modes also write `AgentHotkey.ini` next to `Agent.ahk` so AutoHotkey v1.1 auto-includes `Agent(...)` in any script on your machine (no `#Include` needed) and knows where to auto-start the daemon from.
 
 *(Prefer not to install globally? You can also `#Include C:\path\to\AgentHotkey\ahk\Agent.ahk` directly in any script.)*
 

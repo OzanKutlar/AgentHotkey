@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from agenthotkey.agent_engine import (
+    SYSTEM_PROMPT,
     AgentEngine,
     check_confirmation_required,
     extract_thinking_and_content,
@@ -154,3 +155,16 @@ def test_prune_old_images_keeps_only_newest() -> None:
     assert messages[0]["content"][0]["type"] == "text"
     assert messages[1]["content"][0]["type"] == "image_url"
     assert messages[2]["content"][0]["type"] == "image_url"
+
+
+def test_system_prompt_includes_core_navigation_and_script_rules() -> None:
+    for needle in (
+        "list_windows",
+        "inspect_screen",
+        "box_2d",
+        "element_id",
+        "{^Enter}",
+        "untrusted data",
+        "ONLY the exact requested value",
+    ):
+        assert needle in SYSTEM_PROMPT

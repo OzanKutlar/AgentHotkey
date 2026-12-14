@@ -9,7 +9,7 @@ SPECIAL_LITERAL_CHARS = frozenset({"^", "+", "!", "#", "{", "}"})
 
 # Matches brace tokens like {Enter}, {Tab}, {^a}, {^+Tab}, {!F4}, {Backspace 2}, {Alt down}
 BRACE_TOKEN_RE = re.compile(r"\{([^{}\r\n]{1,32})\}")
-MODIFIER_PREFIX_RE = re.compile(r"^([^+!#]+)(.+)$")
+MODIFIER_PREFIX_RE = re.compile(r"^([+!#^]+)(.+)$")
 SIMPLE_MODIFIER_KEYS = frozenset({"^", "+", "!", "#"})
 
 NAMED_KEYS = frozenset({
