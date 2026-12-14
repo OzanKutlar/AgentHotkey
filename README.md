@@ -1,0 +1,238 @@
+# AgentHotkey
+
+A small Autohotkey library that adds an `Agent()` command that allows you to ask a vision capable LLM to do some automation tasks for you in Autohotkey V1.1 syntax.
+
+Mix fast, deterministic AutoHotkey steps (`Click`, `WinActivate`, `Send`, `Sleep`) with resilient vision-powered steps (`Agent(...)`) so your daily desktop automations survive UI redesigns and website updates.
+
+```ahk
+Click, 246, 110
+WinActivate, ahk_exe WhatsApp.exe
+Agent("Press the family groupchat")
+Send, We're out of milk{Enter}
+Agent("Open the chat with 'Oğuz Bey'")
+message := Agent("Reply with the latest message that Oğuz Bey replied with")
+WinActivate, ahk_exe Calendar.exe
+Click, 1000, 1000
+Sleep, 200
+Agent("Please create the meeting relevant to the following message: " . message)
+```
+
+---
+
+## Features
+
+- **Drop-in `Agent()` function for AHK v1.1**: Install into your AutoHotkey `Lib` folder once and call `Agent("...")` from any script with **zero `#Include` lines**.
+- **100% Standalone**: Ships with its own lightweight local vision-agent daemon (only **one** Python dependency: `httpx`).
+- **Works with any OpenAI-compatible Vision LLM**: Point it at local `llama-server` (`--mmproj`), Ollama, LM Studio, vLLM, OpenAI, or OpenRouter.
+- **Hybrid OCR + Visual Clicking**: Uses Windows 10/11 built-in OCR (`Windows.Media.Ocr`, zero extra installs) for labeled text elements (`e1`, `e2`, ...) **and** normalized `box_2d` visual coordinates for icon-only buttons or empty input fields (like *"press the typing area"*).
+- **Lossless UTF-8 / International Text**: Handles Unicode characters (e.g., Turkish `Oğuz Bey`, `ğ`, `ş`, `İ`, `ö`, `ü`, `ç`) safely across Windows locales.
+- **Action + Value Return**: Use `Agent(...)` both to perform UI actions and to extract clean strings back into AHK variables.
+- **Safe-by-Default Approval Modes**: Auto-approves normal UI navigation (`ui` mode) while prompting via a native Windows `MsgBox` for high-risk actions (closing windows, unknown executables, destructive key combos like `Alt+F4`/`Delete`).
+- **Auto-Starting Local Daemon**: Calling `Agent(...)` automatically starts the background daemon if it is not already running, or you can keep `run_daemon.bat` running for instant response.
+
+---
+
+## Architecture
+
+```text
+Your AHK v1.1 Script
+  └─ Agent("Press the family groupchat")
+       │  HTTP JSON (127.0.0.1:18765, auto-started on demand)
+       ▼
+AgentHotkey Local Daemon (agenthotkey/daemon.py)
+  ├─ Vision + Tool Loop (agenthotkey/agent_engine.py)
+  │    └─ OpenAI-compatible Vision LLM (/v1/chat/completions)
+  └─ Windows Desktop Tools (agenthotkey/desktop_tools.py)
+       ├─ DPI-aware Screenshot + Windows OCR (screen_capture.ps1)
+       ├─ Win32 Window Inspection & Clipboard
+       └─ AHK v1.1 Mouse / Keyboard / Window Helpers (ahk/helpers/)
+```
+
+---
+
+## Prerequisites
+
+- **Windows 10 / 11**
+- **AutoHotkey v1.1** (Unicode 64-bit `AutoHotkeyU64.exe`)
+- **Python 3.10+**
+- An **OpenAI-compatible vision-capable LLM** (for example, `llama-server` started with `--mmproj`, Ollama, LM Studio, or an OpenAI API key)
+
+---
+
+## Quick Start
+
+### 1. Install the Python dependency
+
+```bat
+pip install -r requirements.txt
+```
+
+### 2. Configure your Vision LLM
+
+Copy `config.example.json` to `config.json` and edit your endpoint/model:
+
+```json
+{
+  "llm_base_url": "http://127.0.0.1:34501/v1",
+  "llm_model": "llama-server",
+  "llm_api_key": "local",
+  "enable_thinking": true,
+  "host": "127.0.0.1",
+  "port": 18765,
+  "auto_approve": "ui",
+  "send_mode": "Input",
+  "human_typing": false,
+  "ahk_path": ""
+}
+```
+
+You can also configure via environment variables (which override `config.json`):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `AGENTHOTKEY_LLM_URL` | `http://127.0.0.1:34501/v1` | OpenAI-compatible base URL |
+| `AGENTHOTKEY_LLM_MODEL` | `llama-server` | Model name sent to `/chat/completions` |
+| `AGENTHOTKEY_LLM_API_KEY` | `local` | Bearer token / API key |
+| `AGENTHOTKEY_ENABLE_THINKING` | `true` | Send thinking flag for reasoning models |
+| `AGENTHOTKEY_PORT` | `18765` | Local daemon loopback port |
+| `AGENTHOTKEY_AUTO_APPROVE` | `ui` | Default approval mode (`ui`, `all`, `none`) |
+| `AGENTHOTKEY_AHK_PATH` | *(auto-detected)* | Explicit path to `AutoHotkeyU64.exe` (v1.1) |
+
+### 3. Install the AutoHotkey Library
+
+Run `install_lib.bat`:
+
+```bat
+install_lib.bat
+```
+
+This copies `ahk\Agent.ahk` into `%USERPROFILE%\Documents\AutoHotkey\Lib\Agent.ahk` and writes `AgentHotkey.ini` next to it so AutoHotkey v1.1 auto-includes `Agent(...)` in any script on your machine and knows where to launch the daemon from.
+
+*(Prefer not to install globally? You can also `#Include C:\path\to\AgentHotkey\ahk\Agent.ahk` directly in any script.)*
+
+### 4. Test It
+
+Run `examples\quick_test.ahk` and press **`Ctrl+Alt+T`**, or test directly from a terminal:
+
+```bat
+python -m agenthotkey run "What application window is currently active? Reply with only the app name."
+```
+
+---
+
+## Running the Daemon
+
+`Agent.ahk` talks to a lightweight local HTTP server bound strictly to **`127.0.0.1:18765`** (loopback only — never exposed to your LAN).
+
+### Option A: Auto-Start (Default)
+
+You do **not** need to start anything manually. The first time an AHK script calls `Agent(...)`, if `127.0.0.1:18765` is not responding and `auto_start` is enabled (the default), `Agent.ahk` launches `python -m agenthotkey serve` silently in the background and waits until `/health` is ready.
+
+### Option B: Manual / Always-On Daemon
+
+For zero cold-start delay (or to view live tool logs in a console window), start the daemon once with:
+
+```bat
+run_daemon.bat
+```
+
+or via CLI:
+
+```bat
+python -m agenthotkey serve --port 18765
+```
+
+To stop a background daemon from AHK, call `Agent_StopDaemon()`, or send `POST http://127.0.0.1:18765/v1/shutdown`.
+
+### Daemon HTTP Endpoints
+
+| Endpoint | Method | Description |
+| --- | --- | --- |
+| `/health` | `GET` | Health check and active LLM/config metadata |
+| `/v1/agent` | `POST` | Run an agent prompt (`prompt`, `auto_approve`, `session_id`, `window_hint`, optional LLM overrides) |
+| `/v1/agent/confirm` | `POST` | Approve or reject a gated tool call (`session_id`, `confirmation_id`, `approved`, `rejection_reason`) |
+| `/v1/shutdown` | `POST` | Gracefully shut down the loopback daemon |
+
+---
+
+## AutoHotkey API Reference
+
+### `reply := Agent(prompt, opts := "")`
+
+Runs a vision-agent step or screen query and returns the clean reply string.
+
+- `prompt` *(String)*: Instruction or question (e.g., `"Press the family groupchat"`, `"Reply with the latest message"`).
+- `opts` *(Object, optional)*: Per-call overrides for any option supported by `Agent_Config` plus:
+  - `window`: Window title or exe hint to focus/inspect first (e.g., `"WhatsApp"`).
+  - `session_id`: Explicit session ID to continue.
+
+```ahk
+Agent("Click the Search box", {window: "WhatsApp"})
+msg := Agent("Read the latest message from Oğuz Bey")
+```
+
+### `Agent_Config(opts := "")`
+
+Sets script-wide defaults (or returns a copy of the current configuration if called with no arguments).
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `daemon_url` | `"http://127.0.0.1:18765"` | Local AgentHotkey daemon URL |
+| `auto_start` | `true` | Automatically start the daemon hidden if not running |
+| `approve` | `"ui"` | Approval mode: `"ui"`, `"all"`, or `"ask"` |
+| `on_confirm` | `"ask"` | When a gated action is hit: `"ask"` (Yes/No `MsgBox`) or `"reject"` |
+| `on_error` | `"throw"` | Error behavior: `"throw"`, `"return"` (returns `""`), or `"msgbox"` |
+| `keep_session` | `false` | `false` = fresh session per call (recommended); `true` = keep multi-turn memory |
+| `timeout_s` | `120` | HTTP request timeout in seconds |
+| `show_tray_tip` | `true` | Show running status in the script's tray icon hover text |
+| `llm_url` | `""` | Optional per-script LLM base URL override |
+| `model` | `""` | Optional per-script LLM model override |
+| `api_key` | `""` | Optional per-script LLM API key override |
+| `repo_dir` | *(auto)* | Path to the `AgentHotkey` repo for auto-starting the daemon |
+| `python_exe` | `"pythonw.exe"` | Python executable used for hidden auto-start |
+
+```ahk
+Agent_Config({approve: "ui", timeout_s: 90, on_error: "msgbox"})
+```
+
+### Helper Functions
+
+- `Agent_NewSession()` — Clears the saved session ID when `keep_session: true`.
+- `Agent_LastResult()` — Returns `{ok, status, reply, error, session_id, tool_calls, thinking, http_status}` from the most recent `Agent()` call.
+- `Agent_Cancel()` — Aborts an in-flight `Agent()` request (can be bound to an emergency hotkey like `Esc::Agent_Cancel()`).
+- `Agent_Health()` — Returns `{ok, version, llm_base_url, llm_model, error}` from the daemon.
+- `Agent_StopDaemon()` — Cleanly stops the background daemon.
+
+---
+
+## Approval & Safety Modes
+
+Screen content (chat messages, emails, web pages) is treated as untrusted data to protect against prompt injection.
+
+- **`"ui"` (default)**: Auto-approves normal desktop UI automation (`inspect_screen`, `click_element`, `type_into_element`, `scroll`, `move_mouse`, `list_windows`, `open_url`, `read_clipboard`, `write_clipboard`, focusing windows, safe app launches, and non-destructive keystrokes). Still asks via a native Windows Yes/No `MsgBox` before closing windows, launching arbitrary executables, or sending destructive key combos (`Alt+F4`, `Ctrl+W`, `Ctrl+Q`, `Win+R`, `Win+X`, `Delete`).
+- **`"all"`**: Auto-approves every tool call with zero confirmation prompts. Use only for trusted workflows.
+- **`"ask"` (server: `"none"`)**: Prompts via `MsgBox` before every click, typing action, launch, close, or URL.
+
+For fully unattended scripts that should abort rather than pop up a `MsgBox` if a high-risk action is attempted, set:
+
+```ahk
+Agent_Config({approve: "ui", on_confirm: "reject"})
+```
+
+---
+
+## Running Tests
+
+```bat
+pytest tests/
+AutoHotkeyU64.exe tests\test_agent_lib.ahk
+```
+
+---
+
+## Troubleshooting
+
+- **"Could not reach LLM"**: Ensure your vision LLM server (e.g., `llama-server` with `--mmproj`) is running and matches `llm_base_url` in `config.json`.
+- **Auto-start fails to launch daemon**: Verify `python` is on your `PATH` (or set `python_exe` in `Agent_Config`), and run `run_daemon.bat` once to see console output.
+- **Clicks slightly offset on HiDPI / multi-monitor setups**: `AgentHotkey` is per-monitor DPI aware across Win32, PowerShell capture, and `mouse_action.ahk`. Ensure you are using AutoHotkey v1.1 Unicode (`AutoHotkeyU64.exe`).
+- **OCR returns empty text**: Windows 10/11 OCR requires at least one Windows OCR language pack (installed by default for your system language). Even if OCR is unavailable, visual `box_2d` clicking still works using the screenshot.

@@ -1,0 +1,12 @@
+{
+  "llm_base_url": "http://127.0.0.1:34501/v1",
+  "llm_model": "llama-server",
+  "llm_api_key": "local",
+  "enable_thinking": true,
+  "host": "127.0.0.1",
+  "port": 18765,
+  "auto_approve": "ui",
+  "send_mode": "Input",
+  "human_typing": false,
+  "ahk_path": ""
+}
