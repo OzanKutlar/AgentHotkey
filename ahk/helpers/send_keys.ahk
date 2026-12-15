@@ -42,6 +42,8 @@ Loop, Parse, payload, `n
 {
     if (A_LoopField = "")
         continue
+    if (A_Args.Length() < 4 || !WinActive("ahk_id " . A_Args[4]))
+        ExitApp, 5
     Send, %A_LoopField%
     if (typingDelay > 0)
         Sleep, %typingDelay%

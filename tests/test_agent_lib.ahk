@@ -50,6 +50,16 @@ cfg := Agent_Config({approve: "all", timeout_s: 45})
 AssertEq(cfg.approve, "all", "config update approve")
 AssertEq(cfg.timeout_s, 45, "config update timeout")
 
+for _, invalid in ["{", "[]junk", "{""ok"":", "[1,"] {
+    rejected := false
+    try {
+        Agent__JsonDecode(invalid)
+    } catch {
+        rejected := true
+    }
+    AssertEq(rejected, true, "Reject incomplete or trailing JSON")
+}
+
 if (failures.Length() > 0) {
     msg := "AgentHotkey AHK tests FAILED (" . failures.Length() . "):`n"
     for _, f in failures

@@ -84,6 +84,9 @@ class SnapshotCache:
             self._items = self._items[-self._max_items :]
         return snap
 
+    def clear(self):
+        self._items.clear()
+
     def latest(self) -> ScreenSnapshot | None:
         return self._items[-1] if self._items else None
 
@@ -171,6 +174,8 @@ def staleness_reason(
 ) -> str:
     if (now - snapshot.created_at) > ttl_s:
         return f"Snapshot {snapshot.snapshot_id} expired; call inspect_screen again."
+    if snapshot.hwnd > 0 and current_rect is None:
+        return "Window no longer available; inspect again."
     if snapshot.hwnd > 0 and current_rect is not None:
         if _rect_drifted(snapshot.region, current_rect):
             return f"Window moved or resized since snapshot {snapshot.snapshot_id}; call inspect_screen again."
@@ -185,6 +190,8 @@ def frame_staleness_reason(
 ) -> str:
     if (now - frame.created_at) > ttl_s:
         return "Latest screenshot expired; call inspect_screen again."
+    if frame.hwnd > 0 and current_rect is None:
+        return "Window no longer available; inspect again."
     if frame.hwnd > 0 and current_rect is not None:
         if _rect_drifted(frame.region, current_rect):
             return "Window moved or resized since the latest screenshot; call inspect_screen again."
@@ -271,6 +278,8 @@ def box_2d_to_region_point(raw_box: Any, region: dict[str, int]) -> dict[str, An
     px_x2 = reg_x + int(round((x2 / BOX_2D_SCALE) * reg_w))
     px_y2 = reg_y + int(round((y2 / BOX_2D_SCALE) * reg_h))
 
+    px_x1 = min(px_x1, reg_x + reg_w - 1)
+    px_y1 = min(px_y1, reg_y + reg_h - 1)
     box_w = max(1, px_x2 - px_x1)
     box_h = max(1, px_y2 - px_y1)
     center_x = px_x1 + box_w // 2

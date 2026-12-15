@@ -18,19 +18,59 @@
 Agent(prompt, opts := "") {
     state := Agent__State()
     cfg := Agent__MergeConfig(state.config, opts)
+    if (IsObject(opts) && opts.HasKey("llm_url") && !(opts.llm_url == state.config.llm_url) && !opts.HasKey("api_key"))
+        cfg.api_key := ""
+    if (state.busy)
+        throw Exception("Another Agent call is active")
+    state.busy := true
+    state.cancel_requested := false
+    state.request_id := ""
+    state.active_url := Agent__NormalizeHttpUrl(cfg.daemon_url)
+    state.finished := false
+    state.failure_status := "error"
+    try {
+        return Agent__Run(prompt, cfg, state)
+    } catch e {
+        if (InStr(e.Message, "AgentHotkey Error: ") = 1)
+            throw e
+        return Agent__HandleError(cfg, state, e.Message, 0)
+    } finally {
+        if (!state.finished && state.request_id != "")
+            Agent__NotifyCancel(state)
+        Agent__ClearTrayTip(cfg)
+        state.request_id := ""
+        state.cancel_requested := false
+        state.busy := false
+    }
+}
+
+Agent__Run(prompt, cfg, state) {
+    if (!RegExMatch(state.active_url, "i)^http://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}$") || !Agent__ExtractPort(state.active_url, 0))
+        throw Exception("Expected a local daemon URL with a valid port")
+    if (cfg.timeout_s < 1 || cfg.timeout_s > 3600)
+        throw Exception("timeout_s must be 1..3600")
     promptStr := Trim("" . prompt)
     if (promptStr = "") {
         return Agent__HandleError(cfg, state, "Agent prompt must not be empty.", 0)
     }
 
-    state.cancel_requested := false
     if (!Agent__EnsureDaemon(cfg, errMsg)) {
         return Agent__HandleError(cfg, state, errMsg, 0)
     }
 
     payload := {}
     payload["prompt"] := promptStr
-    payload["auto_approve"] := Agent__NormalizeApprove(cfg.approve)
+    if (state.cancel_requested)
+        throw Exception("Cancelled")
+    VarSetCapacity(guid, 16, 0)
+    VarSetCapacity(buffer, 78, 0)
+    if (DllCall("ole32\CoCreateGuid", "Ptr", &guid) != 0 || !DllCall("ole32\StringFromGUID2", "Ptr", &guid, "Ptr", &buffer, "Int", 39))
+        throw Exception("Could not allocate request ID")
+    state.request_id := SubStr(StrGet(&buffer, "UTF-16"), 2, 36)
+    payload["request_id"] := state.request_id
+    payload["timeout_s"] := cfg.timeout_s + 0
+    if (cfg.approve != "")
+        payload["auto_approve"] := Agent__NormalizeApprove(cfg.approve)
     if (cfg.window != "") {
         payload["window_hint"] := cfg.window
     }
@@ -51,6 +91,7 @@ Agent(prompt, opts := "") {
 
     Agent__SetTrayTip(cfg, "AgentHotkey: " . Agent__Shorten(promptStr, 48))
     try {
+        started := A_TickCount
         url := Agent__NormalizeHttpUrl(cfg.daemon_url) . "/v1/agent"
         httpRes := Agent__HttpRequest("POST", url, Agent__JsonEncode(payload), cfg.timeout_s)
         if (!httpRes.ok) {
@@ -63,7 +104,8 @@ Agent(prompt, opts := "") {
             Agent__ClearTrayTip(cfg)
             return Agent__HandleError(cfg, state, "Daemon returned invalid JSON response.", httpRes.status)
         }
-        if (httpRes.status >= 400 || data["ok"] = 0) {
+        if (httpRes.status != 200 || data["ok"] != 1) {
+            state.failure_status := data.HasKey("status") ? data.status : "error"
             errText := data.HasKey("error") ? data["error"] : ("HTTP " . httpRes.status)
             Agent__ClearTrayTip(cfg)
             return Agent__HandleError(cfg, state, errText, httpRes.status)
@@ -87,7 +129,7 @@ Agent(prompt, opts := "") {
                 rejReason := "Script configured with on_confirm=reject"
             } else {
                 desc := pending.HasKey("description") ? pending["description"] : "Allow gated agent action?"
-                MsgBox, 262180, AgentHotkey Confirmation, % "Allow agent action?`n`n" . desc
+                MsgBox, 262436, AgentHotkey Confirmation, % "Allow agent action?`n`n" . desc
                 IfMsgBox, Yes
                     approved := true
                 else {
@@ -96,7 +138,13 @@ Agent(prompt, opts := "") {
                 }
             }
 
+            if (state.cancel_requested)
+                throw Exception("Cancelled")
+            left := cfg.timeout_s - (A_TickCount - started) / 1000
+            if (left <= 0)
+                throw Exception("Agent deadline expired")
             confirmPayload := {}
+            confirmPayload["request_id"] := state.request_id
             confirmPayload["session_id"] := data["session_id"]
             confirmPayload["confirmation_id"] := pending["confirmation_id"]
             confirmPayload["approved"] := Agent__Bool(approved)
@@ -105,13 +153,14 @@ Agent(prompt, opts := "") {
             }
 
             confirmUrl := Agent__NormalizeHttpUrl(cfg.daemon_url) . "/v1/agent/confirm"
-            httpRes := Agent__HttpRequest("POST", confirmUrl, Agent__JsonEncode(confirmPayload), cfg.timeout_s)
+            httpRes := Agent__HttpRequest("POST", confirmUrl, Agent__JsonEncode(confirmPayload), left)
             if (!httpRes.ok) {
                 Agent__ClearTrayTip(cfg)
                 return Agent__HandleError(cfg, state, httpRes.error, httpRes.status)
             }
             data := Agent__JsonDecode(httpRes.body)
-            if (!IsObject(data) || httpRes.status >= 400 || data["ok"] = 0) {
+            if (!IsObject(data) || httpRes.status != 200 || data["ok"] != 1) {
+                state.failure_status := (IsObject(data) && data.HasKey("status")) ? data.status : "error"
                 errText := (IsObject(data) && data.HasKey("error")) ? data["error"] : ("HTTP " . httpRes.status)
                 Agent__ClearTrayTip(cfg)
                 return Agent__HandleError(cfg, state, errText, httpRes.status)
@@ -119,6 +168,9 @@ Agent(prompt, opts := "") {
         }
 
         Agent__ClearTrayTip(cfg)
+        if (state.cancel_requested || data.status != "completed" || Trim(data.reply) = "")
+            throw Exception("Agent did not complete or exceeded confirmation limit")
+        state.finished := true
         if (cfg.keep_session && data.HasKey("session_id")) {
             state.session_id := data["session_id"]
         }
@@ -143,6 +195,8 @@ Agent(prompt, opts := "") {
 Agent_Config(opts := "") {
     state := Agent__State()
     if (IsObject(opts)) {
+        if (opts.HasKey("llm_url") && !(opts.llm_url == state.config.llm_url) && !opts.HasKey("api_key"))
+            state.config.api_key := ""
         for key, val in opts {
             state.config[key] := val
         }
@@ -166,7 +220,16 @@ Agent_LastResult() {
 
 Agent_Cancel() {
     state := Agent__State()
+    if (!state.busy)
+        return
     state.cancel_requested := true
+    if (state.request_id != "")
+        Agent__NotifyCancel(state)
+}
+
+Agent__NotifyCancel(state) {
+    body := Agent__JsonEncode({request_id: state.request_id})
+    return Agent__HttpRequest("POST", state.active_url . "/v1/agent/cancel", body, 2, true)
 }
 
 Agent_Health() {
@@ -177,8 +240,12 @@ Agent_Health() {
     if (!httpRes.ok) {
         return {ok: false, error: httpRes.error, http_status: httpRes.status}
     }
-    data := Agent__JsonDecode(httpRes.body)
-    if (!IsObject(data)) {
+    try {
+        data := Agent__JsonDecode(httpRes.body)
+    } catch e {
+        return {ok: false, error: e.Message, http_status: httpRes.status}
+    }
+    if (httpRes.status != 200 || !IsObject(data) || data.ok != 1) {
         return {ok: false, error: "Invalid JSON from /health", http_status: httpRes.status}
     }
     return data
@@ -189,7 +256,14 @@ Agent_StopDaemon() {
     cfg := state.config
     url := Agent__NormalizeHttpUrl(cfg.daemon_url) . "/v1/shutdown"
     httpRes := Agent__HttpRequest("POST", url, "{}", 3)
-    return httpRes.ok
+    if (!httpRes.ok || httpRes.status != 200)
+        return false
+    try {
+        info := Agent__JsonDecode(httpRes.body)
+        return (info.ok = 1 && info.status = "shutting_down")
+    } catch {
+        return false
+    }
 }
 
 ; =============================================================================
@@ -207,7 +281,7 @@ Agent__State() {
         cfg := {}
         cfg.daemon_url := "http://127.0.0.1:" . port
         cfg.auto_start := true
-        cfg.approve := (envApprove != "") ? envApprove : "ui"
+        cfg.approve := envApprove
         cfg.on_confirm := "ask"
         cfg.on_error := "throw"
         cfg.keep_session := false
@@ -264,7 +338,12 @@ Agent__EnsureDaemon(cfg, ByRef errOut) {
     errOut := ""
     healthUrl := Agent__NormalizeHttpUrl(cfg.daemon_url) . "/health"
     probe := Agent__HttpRequest("GET", healthUrl, "", 1.5)
+    if (state.cancel_requested)
+        throw Exception("Cancelled")
     if (probe.ok && probe.status = 200) {
+        info := Agent__JsonDecode(probe.body)
+        if (info.version != "0.2.0")
+            throw Exception("Restart AgentHotkey with the matching updated daemon")
         return true
     }
     if (!cfg.auto_start) {
@@ -279,11 +358,12 @@ Agent__EnsureDaemon(cfg, ByRef errOut) {
 
     port := Agent__ExtractPort(cfg.daemon_url, 18765)
     pyExe := (cfg.python_exe != "") ? cfg.python_exe : "pythonw.exe"
-    cmd := """" . pyExe . """ -m agenthotkey serve --host 127.0.0.1 --port " . port
+    host := InStr(cfg.daemon_url, "[::1]") ? "::1" : "127.0.0.1"
+    cmd := """" . pyExe . """ -m agenthotkey serve --host " . host . " --port " . port
     try {
         Run, %cmd%, %repoDir%, Hide
     } catch {
-        fallbackCmd := "python.exe -m agenthotkey serve --host 127.0.0.1 --port " . port
+        fallbackCmd := "python.exe -m agenthotkey serve --host " . host . " --port " . port
         try {
             Run, %fallbackCmd%, %repoDir%, Hide
         } catch e {
@@ -301,7 +381,9 @@ Agent__EnsureDaemon(cfg, ByRef errOut) {
         }
         check := Agent__HttpRequest("GET", healthUrl, "", 1.0)
         if (check.ok && check.status = 200) {
-            return true
+            info := Agent__JsonDecode(check.body)
+            if (info.version = "0.2.0")
+                return true
         }
     }
     errOut := "Timed out waiting for AgentHotkey daemon to start at " . cfg.daemon_url . ". Run run_daemon.bat to inspect startup logs."
@@ -309,9 +391,13 @@ Agent__EnsureDaemon(cfg, ByRef errOut) {
 }
 
 Agent__HandleError(cfg, state, errMsg, httpStatus) {
+    if (state.request_id != "" && !state.finished) {
+        Agent__NotifyCancel(state)
+        state.request_id := ""
+    }
     res := {}
     res.ok := false
-    res.status := "error"
+    res.status := state.cancel_requested ? "cancelled" : state.failure_status
     res.reply := ""
     res.error := errMsg
     res.session_id := state.session_id
@@ -338,7 +424,9 @@ Agent__NormalizeApprove(raw) {
     if (clean = "all") {
         return "all"
     }
-    return "ui"
+    if (clean = "ui")
+        return "ui"
+    throw Exception("Invalid approval mode")
 }
 
 Agent__NormalizeHttpUrl(url) {
@@ -360,7 +448,7 @@ Agent__NormalizeHttpUrl(url) {
 }
 
 Agent__ExtractPort(url, defaultPort) {
-    if (RegExMatch(url, ":([0-9]{2,5})(?:/|$)", m)) {
+    if (RegExMatch(url, ":([0-9]{1,5})(?:/|$)", m)) {
         port := m1 + 0
         if (port >= 1 && port <= 65535) {
             return port
@@ -399,13 +487,25 @@ Agent__ClearTrayTip(cfg) {
 ; Async WinHttp Client with Lossless UTF-8 Response Decoding
 ; =============================================================================
 
-Agent__HttpRequest(method, url, bodyStr, timeoutS) {
+Agent__HttpRequest(method, url, bodyStr, timeoutS, control := false) {
     state := Agent__State()
     timeoutMs := Max(1000, Round(timeoutS * 1000))
     try {
+        if (!RegExMatch(url, "i)^http://(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})/", match))
+            throw Exception("Expected loopback daemon URL with explicit port")
+        EnvGet, localDir, LOCALAPPDATA
+        tokenFile := localDir . "\AgentHotkey\daemon-" . match1 . ".token"
+        FileRead, token, %tokenFile%
+        if (ErrorLevel || !RegExMatch(token, "^[a-f0-9]{64}$"))
+            throw Exception("Daemon token unavailable")
+        if (!control && state.cancel_requested)
+            throw Exception("Cancelled")
         req := ComObjCreate("WinHttp.WinHttpRequest.5.1")
         req.SetTimeouts(5000, 5000, timeoutMs, timeoutMs)
         req.Open(method, url, true)
+        req.SetProxy(1)
+        req.Option(6) := false
+        req.SetRequestHeader("Authorization", "Bearer " . token)
         if (method = "POST") {
             req.SetRequestHeader("Content-Type", "application/json; charset=utf-8")
             req.Send(bodyStr)
@@ -418,7 +518,7 @@ Agent__HttpRequest(method, url, bodyStr, timeoutS) {
         maxPolls := Max(10, Ceil(timeoutMs / 50) + 10)
         done := false
         Loop, %maxPolls% {
-            if (state.cancel_requested) {
+            if (!control && state.cancel_requested) {
                 try req.Abort()
                 return {ok: false, status: 0, body: "", error: "Agent request cancelled."}
             }
@@ -567,9 +667,13 @@ Agent__JsonDecode(text) {
     parser := {src: "" . text, pos: 1, len: StrLen(text)}
     Agent__JsonSkipWs(parser)
     if (parser.pos > parser.len) {
-        return ""
+        throw Exception("Empty JSON")
     }
-    return Agent__JsonParseValue(parser, 0)
+    value := Agent__JsonParseValue(parser, 0)
+    Agent__JsonSkipWs(parser)
+    if (parser.pos <= parser.len)
+        throw Exception("Trailing JSON content")
+    return value
 }
 
 Agent__JsonSkipWs(p) {
@@ -591,7 +695,7 @@ Agent__JsonParseValue(p, depth) {
     }
     Agent__JsonSkipWs(p)
     if (p.pos > p.len) {
-        return ""
+        throw Exception("Missing JSON value")
     }
     ch := SubStr(p.src, p.pos, 1)
     if (ch == "{")
@@ -644,7 +748,7 @@ Agent__JsonParseObject(p, depth) {
             throw Exception("Expected ',' or '}' in JSON object at pos " . p.pos)
         p.pos += 1
     }
-    return obj
+    throw Exception("Incomplete or oversized JSON object")
 }
 
 Agent__JsonParseArray(p, depth) {
@@ -668,7 +772,7 @@ Agent__JsonParseArray(p, depth) {
             throw Exception("Expected ',' or ']' in JSON array at pos " . p.pos)
         p.pos += 1
     }
-    return arr
+    throw Exception("Incomplete or oversized JSON array")
 }
 
 Agent__JsonParseString(p) {
@@ -703,6 +807,8 @@ Agent__JsonParseString(p) {
                 out .= "`t"
             else if (esc == "u") {
                 hexStr := SubStr(p.src, p.pos, 4)
+                if (!RegExMatch(hexStr, "^[0-9A-Fa-f]{4}$"))
+                    throw Exception("Invalid Unicode escape")
                 p.pos += 4
                 code := ("0x" . hexStr) + 0
                 if (code >= 0xD800 && code <= 0xDBFF && SubStr(p.src, p.pos, 2) == "\u") {
@@ -715,13 +821,15 @@ Agent__JsonParseString(p) {
                 }
                 out .= Chr(code)
             } else {
-                out .= esc
+                throw Exception("Invalid JSON escape")
             }
         } else {
+            if (Ord(ch) < 32)
+                throw Exception("Invalid JSON control character")
             out .= ch
         }
     }
-    return out
+    throw Exception("Unterminated string")
 }
 
 Agent__JsonParseNumber(p) {

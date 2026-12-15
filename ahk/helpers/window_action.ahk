@@ -37,9 +37,14 @@ if (action = "focus") {
     }
     WinActivate, ahk_id %hwnd%
     WinWaitActive, ahk_id %hwnd%, , 1
+    if ErrorLevel
+        ExitApp, 5
     ExitApp, 0
 } else if (action = "close") {
     WinClose, ahk_id %hwnd%
+    WinWaitClose, ahk_id %hwnd%, , 2
+    if ErrorLevel
+        ExitApp, 6
     ExitApp, 0
 }
 

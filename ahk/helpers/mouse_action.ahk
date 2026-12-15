@@ -26,6 +26,9 @@ if x is not integer
 if y is not integer
     ExitApp, 1
 
+if (A_Args.Length() < 6 || !WinActive("ahk_id " . A_Args[6]))
+    ExitApp, 5
+
 if (action = "click") {
     button := (A_Args.Length() >= 4) ? A_Args[4] : "Left"
     if (button != "Left" && button != "Right")
@@ -37,6 +40,9 @@ if (action = "click") {
         count := 1
     MouseMove, %x%, %y%, 0
     Sleep, 35
+    MouseGetPos, , , over
+    if (over != A_Args[6] || !WinActive("ahk_id " . A_Args[6]))
+        ExitApp, 5
     Click, %x% %y% %button% %count%
     ExitApp, 0
 }
@@ -53,6 +59,9 @@ if (action = "scroll") {
     wheel := (direction = "up") ? "WheelUp" : "WheelDown"
     MouseMove, %x%, %y%, 0
     Sleep, 25
+    MouseGetPos, , , over
+    if (over != A_Args[6] || !WinActive("ahk_id " . A_Args[6]))
+        ExitApp, 5
     Click, %wheel% %amount%
     ExitApp, 0
 }

@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 from agenthotkey.agent_engine import AgentEngine
-from agenthotkey.config import load_config, normalize_approve_mode
+from agenthotkey.config import load_config, normalize_approve_mode, endpoint
 from agenthotkey.daemon import serve_forever
 from agenthotkey.desktop_tools import DesktopToolbox, enable_dpi_awareness
 
@@ -50,7 +50,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg_path = Path(args.config) if args.config else None
     cfg = load_config(cfg_path)
     if args.llm_url:
-        cfg = replace(cfg, llm_base_url=args.llm_url.strip().rstrip("/"))
+        url = endpoint(args.llm_url)
+        cfg = replace(cfg, llm_base_url=url, llm_api_key=cfg.llm_api_key if url == cfg.llm_base_url else "local")
     if args.model:
         cfg = replace(cfg, llm_model=args.model.strip())
     if args.api_key:
@@ -60,7 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     if command == "serve":
         if getattr(args, "host", None):
             cfg = replace(cfg, host=args.host.strip())
-        if getattr(args, "port", None):
+        if getattr(args, "port", None) is not None:
+            if not 1 <= args.port <= 65535:
+                parser.error("port must be 1..65535")
             cfg = replace(cfg, port=int(args.port))
         if getattr(args, "approve", None):
             cfg = replace(cfg, auto_approve=normalize_approve_mode(args.approve, cfg.auto_approve))

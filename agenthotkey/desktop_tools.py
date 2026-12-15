@@ -17,7 +17,9 @@ from typing import Any
 from urllib.parse import urlparse
 import webbrowser
 
-from agenthotkey.ahk_payload import build_send_units, plan_typing_delay_ms
+from agenthotkey.ahk_payload import build_send_units, plan_typing_delay_ms, literal_units
+from agenthotkey.runtime import check, run_helper, pause, Stopped
+from agenthotkey import winapi
 from agenthotkey.screen_elements import (
     FrameMemo,
     ScreenSnapshot,
@@ -206,7 +208,15 @@ class DesktopToolbox:
         self._ahk_exe: Path | None = None
         self.send_mode = send_mode
         self.human_typing = human_typing
-        self.snapshots = SnapshotCache()
+        if is_windows():
+            winapi.configure()
+        self.reset_capture()
+
+    def reset_capture(self):
+        if hasattr(self, "snapshots"):
+            self.snapshots.clear()
+        else:
+            self.snapshots = SnapshotCache()
         self.frames = FrameMemo()
 
     def ahk_executable(self) -> Path:
@@ -215,6 +225,11 @@ class DesktopToolbox:
         return self._ahk_exe
 
     def dispatch(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        check()
+        if tool_name == "send_keys" and self.frames.latest():
+            self._require_foreground(self.frames.latest().hwnd)
+        if tool_name in {"send_keys", "manage_window", "open_url"}:
+            self.reset_capture()
         if tool_name == "list_windows":
             return self.run_list_windows(arguments)
         if tool_name == "inspect_screen":
@@ -264,6 +279,7 @@ class DesktopToolbox:
 
     def run_open_url(self, arguments: dict[str, Any]) -> dict[str, Any]:
         valid = validate_http_url(str(arguments.get("url", "")))
+        check()
         opened = webbrowser.open(valid)
         return {"ok": bool(opened), "url": valid}
 
@@ -275,6 +291,10 @@ class DesktopToolbox:
         max_width = self._clamp_width(arguments.get("max_width"))
 
         target_win = self._find_target_window(window_query)
+        if not target_win:
+            return {"ok": False, "reason": "window_not_found"}
+        if window_query:
+            self._focus_hwnd(target_win["_hwnd_int"])
         visible = self._visible_window_titles()
         snapshot, img_payload, status = self._capture_snapshot_and_image(
             target_win,
@@ -297,10 +317,10 @@ class DesktopToolbox:
         target = self.resolve_pointer_target(arguments, allow_center=False)
         if not target.get("ok"):
             return target
-        self._focus_hwnd(int(target.get("hwnd") or 0))
+        self._verify_target(target)
         clicks = "2" if bool(arguments.get("double", False)) else "1"
         button = MOUSE_BUTTONS.get(str(arguments.get("button", "left") or "left").strip().lower(), "Left")
-        self._run_mouse_ahk(["click", str(target["x"]), str(target["y"]), button, clicks])
+        self._run_mouse_ahk(["click", str(target["x"]), str(target["y"]), button, clicks], target["hwnd"])
         return self._after_action_result(target, "clicked")
 
     def run_type_into_element(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -309,13 +329,15 @@ class DesktopToolbox:
             raise ValueError("'text' to type must not be empty")
         if len(text) > MAX_TYPE_CHARS:
             raise ValueError(f"'text' exceeds {MAX_TYPE_CHARS} characters")
+        literal_units(text)
         target = self.resolve_pointer_target(arguments, allow_center=False)
         if not target.get("ok"):
             return target
-        self._focus_hwnd(int(target.get("hwnd") or 0))
-        self._run_mouse_ahk(["click", str(target["x"]), str(target["y"]), "Left", "1"])
-        time.sleep(TYPE_AFTER_CLICK_DELAY_S)
-        self._execute_ahk_send(text)
+        self._verify_target(target)
+        self._run_mouse_ahk(["click", str(target["x"]), str(target["y"]), "Left", "1"], target["hwnd"])
+        pause(TYPE_AFTER_CLICK_DELAY_S)
+        self._require_foreground(target["hwnd"])
+        self._execute_ahk_send(text, literal=True, hwnd=target["hwnd"])
         return self._after_action_result(target, "typed")
 
     def run_scroll(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -330,15 +352,16 @@ class DesktopToolbox:
         target = self.resolve_pointer_target(arguments, allow_center=True)
         if not target.get("ok"):
             return target
-        self._focus_hwnd(int(target.get("hwnd") or 0))
-        self._run_mouse_ahk(["scroll", str(target["x"]), str(target["y"]), direction, str(amount)])
+        self._verify_target(target)
+        self._run_mouse_ahk(["scroll", str(target["x"]), str(target["y"]), direction, str(amount)], target["hwnd"])
         return self._after_action_result(target, "scrolled")
 
     def run_move_mouse(self, arguments: dict[str, Any]) -> dict[str, Any]:
         target = self.resolve_pointer_target(arguments, allow_center=False)
         if not target.get("ok"):
             return target
-        self._run_mouse_ahk(["move", str(target["x"]), str(target["y"])])
+        self._verify_target(target)
+        self._run_mouse_ahk(["move", str(target["x"]), str(target["y"]), "-", "-"], target["hwnd"])
         return self._after_action_result(target, "moved")
 
     def run_send_keys(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -348,6 +371,8 @@ class DesktopToolbox:
         if len(raw_steps) > MAX_MACRO_STEPS:
             raise ValueError(f"Macro exceeds maximum of {MAX_MACRO_STEPS} steps")
 
+        hwnd = self._foreground_hwnd()
+        self._require_foreground(hwnd)
         executed = 0
         for step in raw_steps:
             if not isinstance(step, dict):
@@ -358,10 +383,11 @@ class DesktopToolbox:
             except (TypeError, ValueError):
                 wait_ms = 120
             if text:
-                self._execute_ahk_send(text)
+                self._require_foreground(hwnd)
+                self._execute_ahk_send(text, hwnd=hwnd)
                 executed += 1
             if wait_ms > 0:
-                time.sleep(wait_ms / 1000.0)
+                pause(wait_ms / 1000.0)
         if executed == 0:
             raise ValueError("send_keys contained no non-empty text steps")
         return {"ok": True, "steps_executed": executed}
@@ -381,7 +407,7 @@ class DesktopToolbox:
                 return {"ok": True, "text": ""}
             ptr = kernel32.GlobalLock(handle)
             if not ptr:
-                return {"ok": True, "text": ""}
+                raise RuntimeError("Could not lock clipboard data")
             try:
                 text = ctypes.wstring_at(ptr)
             finally:
@@ -396,28 +422,29 @@ class DesktopToolbox:
             raise ValueError(f"Clipboard text exceeds {MAX_CLIPBOARD_CHARS} characters")
         if not is_windows():
             return {"ok": False, "error": "Clipboard access is only supported on Windows"}
-        user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         encoded = (text + "\0").encode("utf-16-le")
         hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
         if not hmem:
             raise RuntimeError("GlobalAlloc failed for clipboard write")
-        ptr = kernel32.GlobalLock(hmem)
-        if not ptr:
-            kernel32.GlobalFree(hmem)
-            raise RuntimeError("GlobalLock failed for clipboard write")
-        ctypes.memmove(ptr, encoded, len(encoded))
-        kernel32.GlobalUnlock(hmem)
-        if not user32.OpenClipboard(None):
-            kernel32.GlobalFree(hmem)
-            raise RuntimeError("Could not open Windows clipboard")
         try:
-            user32.EmptyClipboard()
-            if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
-                kernel32.GlobalFree(hmem)
-                raise RuntimeError("SetClipboardData failed")
+            ptr = kernel32.GlobalLock(hmem)
+            if not ptr:
+                raise RuntimeError("GlobalLock failed")
+            try:
+                ctypes.memmove(ptr, encoded, len(encoded))
+            finally:
+                kernel32.GlobalUnlock(hmem)
+            with winapi.clipboard_owner() as owner:
+                check()
+                if not owner.EmptyClipboard():
+                    raise RuntimeError("EmptyClipboard failed")
+                if not owner.SetClipboardData(CF_UNICODETEXT, hmem):
+                    raise RuntimeError("SetClipboardData failed")
+                hmem = None
         finally:
-            user32.CloseClipboard()
+            if hmem:
+                kernel32.GlobalFree(hmem)
         return {"ok": True, "chars": len(text)}
 
     # ------------------------------------------------------------ Target Resolution
@@ -479,12 +506,19 @@ class DesktopToolbox:
                 occurrence = int(raw_occ)
             except (TypeError, ValueError):
                 occurrence = None
-        snap = self.snapshots.latest()
+        sid = str(arguments.get("snapshot_id") or "")
+        snap = self.snapshots.get(sid) if sid else self.snapshots.latest()
+        if not snap and sid:
+            return {"ok": False, "reason": "no_snapshot"}
         if snap is None:
             fg = self._foreground_window_info()
             snap, _img, _status = self._capture_snapshot_and_image(fg, include_ocr=True, max_width=SCREENSHOT_DEFAULT_MAX_WIDTH)
         if snap is None:
             return {"ok": False, "reason": "no_snapshot", "message": "Could not capture screen for OCR lookup."}
+        rect = self._get_window_rect(snap.hwnd) if snap.hwnd else None
+        stale = staleness_reason(snap, rect, time.monotonic(), self.snapshots.ttl_s)
+        if stale:
+            return {"ok": False, "reason": "stale_snapshot", "message": stale}
         found = resolve_text_target(snap.elements, target_text, occurrence)
         if not found.get("ok"):
             return found
@@ -505,6 +539,9 @@ class DesktopToolbox:
 
     def _resolve_by_box_2d(self, arguments: dict[str, Any]) -> dict[str, Any]:
         frame = self.frames.latest()
+        sid = arguments.get("snapshot_id")
+        if sid and (not self.snapshots.latest() or self.snapshots.latest().snapshot_id != sid):
+            return {"ok": False, "reason": "stale_screenshot"}
         if frame is None:
             return {
                 "ok": False,
@@ -585,6 +622,13 @@ class DesktopToolbox:
         win_title = str(target_win.get("title", "Full Screen")) if target_win else "Full Screen"
         bounds = target_win.get("bounds") if target_win else None
 
+        if not hwnd or not bounds or min(bounds["width"], bounds["height"]) < 40:
+            raise RuntimeError("No usable target window")
+        self._require_foreground(hwnd)
+        bounds = self._get_window_rect(hwnd)
+        if not bounds or min(bounds["width"], bounds["height"]) < 40:
+            raise RuntimeError("Window unavailable")
+        self.reset_capture()
         fd, img_path = tempfile.mkstemp(prefix="agenthotkey_screen_", suffix=".jpg")
         os.close(fd)
         try:
@@ -595,6 +639,7 @@ class DesktopToolbox:
                 "Bypass",
                 "-File",
                 str(SCREEN_SCRIPT),
+                "-WindowHandle", str(hwnd),
                 "-MaxWidth",
                 str(max_width),
                 "-ImageOutPath",
@@ -610,7 +655,7 @@ class DesktopToolbox:
             if include_ocr:
                 cmd.append("-IncludeOcr")
 
-            proc = subprocess.run(
+            proc = run_helper(
                 cmd,
                 capture_output=True,
                 text=True,
@@ -625,7 +670,13 @@ class DesktopToolbox:
 
             raw_out = proc.stdout.strip()
             payload = json.loads(raw_out) if raw_out else {}
-            region = payload.get("region") if isinstance(payload.get("region"), dict) else {"x": 0, "y": 0, "width": 1920, "height": 1080}
+            self._require_foreground(hwnd)
+            region = payload.get("region")
+            if region != bounds or bounds != self._get_window_rect(hwnd):
+                raise RuntimeError("Window changed during capture or exceeds capture limits")
+            data = Path(img_path).read_bytes()
+            if not data or len(data) > SCREENSHOT_MAX_BYTES:
+                raise RuntimeError("Missing or oversized JPEG. Retry with smaller max_width.")
             self.frames.set(hwnd=hwnd, window_title=win_title, region=region)
             elements = build_elements(payload.get("lines"))
             snap = self.snapshots.add(hwnd=hwnd, window_title=win_title, region=region, elements=elements)
@@ -635,10 +686,7 @@ class DesktopToolbox:
                 "height": int(payload.get("height", 0) or 0),
                 "mime_type": "image/jpeg",
             }
-            if os.path.isfile(img_path):
-                data = Path(img_path).read_bytes()
-                if data and len(data) <= SCREENSHOT_MAX_BYTES:
-                    img_info["image_jpeg_b64"] = base64.b64encode(data).decode("ascii")
+            img_info["image_jpeg_b64"] = base64.b64encode(data).decode("ascii")
             return snap, img_info, str(payload.get("ocr_status", "ok"))
         finally:
             try:
@@ -648,16 +696,18 @@ class DesktopToolbox:
                 pass
 
     def _after_action_result(self, target: dict[str, Any], action: str) -> dict[str, Any]:
-        hwnd = int(target.get("hwnd") or 0)
-        if hwnd:
-            self.snapshots.invalidate_window(hwnd)
-        time.sleep(AFTER_ACTION_DELAY_S)
-        fg = self._foreground_window_info()
-        snap, img_info, status = self._capture_snapshot_and_image(
-            fg,
-            include_ocr=True,
-            max_width=SCREENSHOT_DEFAULT_MAX_WIDTH,
-        )
+        self.reset_capture()
+        pause(AFTER_ACTION_DELAY_S)
+        try:
+            fg = self._foreground_window_info()
+            snap, img_info, status = self._capture_snapshot_and_image(
+                fg, include_ocr=True, max_width=SCREENSHOT_DEFAULT_MAX_WIDTH)
+            if snap is None:
+                raise RuntimeError(img_info.get("error", status))
+        except Stopped:
+            raise
+        except Exception as exc:
+            return {"ok": True, action: True, "observation_failed": True, "error": str(exc)}
         result: dict[str, Any] = {
             "ok": True,
             action: True,
@@ -682,10 +732,10 @@ class DesktopToolbox:
             "elements": [el.compact_line() for el in snapshot.elements[:limit]],
         }
 
-    def _execute_ahk_send(self, text: str) -> None:
+    def _execute_ahk_send(self, text: str, *, hwnd: int, literal=False) -> None:
         if not SEND_KEYS_AHK_SCRIPT.is_file():
             raise FileNotFoundError(f"Missing AHK script: {SEND_KEYS_AHK_SCRIPT}")
-        units = build_send_units(text)
+        units = literal_units(text) if literal else build_send_units(text)
         if not units:
             raise ValueError("Keystroke payload has nothing to type")
         delay_ms = plan_typing_delay_ms(len(units), self.human_typing)
@@ -695,11 +745,11 @@ class DesktopToolbox:
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(payload)
-            result = subprocess.run(
-                [str(self.ahk_executable()), str(SEND_KEYS_AHK_SCRIPT), temp_path, self.send_mode, str(delay_ms)],
+            result = run_helper(
+                [str(self.ahk_executable()), str(SEND_KEYS_AHK_SCRIPT), temp_path, self.send_mode, str(delay_ms), str(hwnd)],
                 capture_output=True,
                 text=True,
-                timeout=AHK_TIMEOUT_S,
+                timeout=AHK_TIMEOUT_S + len(units) * (delay_ms + 20) / 1000,
                 creationflags=CREATE_NO_WINDOW,
             )
             if result.returncode != 0:
@@ -711,11 +761,11 @@ class DesktopToolbox:
             except OSError:
                 pass
 
-    def _run_mouse_ahk(self, args: list[str]) -> None:
+    def _run_mouse_ahk(self, args: list[str], hwnd: int) -> None:
         if not MOUSE_AHK_SCRIPT.is_file():
             raise FileNotFoundError(f"Missing AHK script: {MOUSE_AHK_SCRIPT}")
-        result = subprocess.run(
-            [str(self.ahk_executable()), str(MOUSE_AHK_SCRIPT), *args],
+        result = run_helper(
+            [str(self.ahk_executable()), str(MOUSE_AHK_SCRIPT), *args, str(hwnd)],
             capture_output=True,
             text=True,
             timeout=MOUSE_AHK_TIMEOUT_S,
@@ -728,7 +778,7 @@ class DesktopToolbox:
         if not WINDOW_AHK_SCRIPT.is_file():
             raise FileNotFoundError(f"Missing AHK script: {WINDOW_AHK_SCRIPT}")
         lookup = WINDOW_TITLE_HINTS.get(target.lower(), target)
-        result = subprocess.run(
+        result = run_helper(
             [str(self.ahk_executable()), str(WINDOW_AHK_SCRIPT), mode, lookup],
             capture_output=True,
             text=True,
@@ -744,6 +794,7 @@ class DesktopToolbox:
     def _launch_application(self, target: str) -> dict[str, Any]:
         executable = APP_LAUNCH_ALIASES.get(target.strip().lower(), target.strip())
         resolved = shutil.which(executable)
+        check()
         try:
             if resolved:
                 subprocess.Popen([resolved], creationflags=CREATE_NO_WINDOW)
@@ -755,11 +806,30 @@ class DesktopToolbox:
             raise RuntimeError(f"Could not launch '{target}': {exc}") from exc
         return {"ok": True, "action": "launch_app", "launched": executable}
 
+    def _require_foreground(self, hwnd):
+        check()
+        if not hwnd or self._foreground_hwnd() != hwnd:
+            raise RuntimeError("Foreground window changed")
+
+    def _verify_target(self, target):
+        hwnd = target["hwnd"]
+        self._require_foreground(hwnd)
+        if self._root_window_at(target["x"], target["y"]) != hwnd:
+            raise RuntimeError("Point outside intended window or obscured")
+        rect = self._get_window_rect(hwnd)
+        if not rect:
+            raise RuntimeError("Window unavailable")
+        if target["mode"] in ("target_text", "element_id", "box_2d"):
+            frame = self.frames.latest() if target["mode"] == "box_2d" else self.snapshots.get(target["snapshot_id"])
+            if not frame or frame.region != rect:
+                raise RuntimeError("Target moved")
+
     def _focus_hwnd(self, hwnd: int) -> None:
         if hwnd <= 0 or hwnd == self._foreground_hwnd():
             return
         self._run_window_ahk("focus", f"ahk_id {hwnd}")
-        time.sleep(FOCUS_SETTLE_S)
+        pause(FOCUS_SETTLE_S)
+        self._require_foreground(hwnd)
 
     @staticmethod
     def _clamp_width(raw: Any) -> int:
@@ -774,8 +844,7 @@ class DesktopToolbox:
     def _find_target_window(self, window_query: str) -> dict[str, Any] | None:
         if window_query:
             matches = filter_windows_list(self._enumerate_win32_windows(), query=window_query, include_minimized=False)
-            if matches:
-                return matches[0]
+            return matches[0] if len(matches) == 1 else None
         return self._foreground_window_info()
 
     def _visible_window_titles(self) -> list[str]:

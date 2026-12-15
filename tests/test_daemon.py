@@ -32,14 +32,14 @@ def test_daemon_health_and_agent_utf8_roundtrip() -> None:
     thread.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=5.0, trust_env=False, headers={"Authorization": "Bearer " + server.token}) as client:
             health = client.get(f"{base}/health")
             assert health.status_code == 200
             assert health.json()["ok"] is True
 
             resp = client.post(
                 f"{base}/v1/agent",
-                json={"prompt": "Reply with Oğuz Bey's latest message", "auto_approve": "ui"},
+                json={"request_id": "0123456789abcdef", "prompt": "Reply with Oğuz Bey's latest message", "auto_approve": "ui"},
             )
             assert resp.status_code == 200
             body = resp.json()
@@ -78,23 +78,24 @@ def test_daemon_confirm_endpoint_handles_rejection() -> None:
     thread.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        with httpx.Client(timeout=5.0) as client:
-            first = client.post(f"{base}/v1/agent", json={"prompt": "Close Notepad"}).json()
+        with httpx.Client(timeout=5.0, trust_env=False, headers={"Authorization": "Bearer " + server.token}) as client:
+            first = client.post(f"{base}/v1/agent", json={"request_id": "0123456789abcdef", "prompt": "Close Notepad"}).json()
             assert first["status"] == "confirmation_required"
             conf_id = first["pending_confirmation"]["confirmation_id"]
 
             second = client.post(
                 f"{base}/v1/agent/confirm",
                 json={
+                    "request_id": "0123456789abcdef",
                     "session_id": first["session_id"],
                     "confirmation_id": conf_id,
                     "approved": False,
                     "rejection_reason": "Keep it open",
                 },
             ).json()
-            assert second["ok"] is True
-            assert second["status"] == "completed"
-            assert "did not close" in second["reply"]
+            assert second["ok"] is False
+            assert second["status"] == "rejected"
+            assert len(engine._replies) == 1
     finally:
         server.shutdown()
         server.server_close()

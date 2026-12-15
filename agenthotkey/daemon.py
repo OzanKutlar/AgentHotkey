@@ -7,6 +7,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import threading
+import os
+import re
+import secrets
+import socket
+from pathlib import Path
 from typing import Any
 
 from agenthotkey import __version__
@@ -20,13 +25,28 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class AgentHotkeyHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = False
     daemon_threads = True
 
     def __init__(self, server_address: tuple[str, int], engine: AgentEngine, config: AgentHotkeyConfig) -> None:
         self.engine = engine
         self.config = config
+        if server_address[0] == "::1":
+            self.address_family = socket.AF_INET6
+        self.token = secrets.token_hex(32)
         super().__init__(server_address, AgentHotkeyRequestHandler)
+
+    def service_actions(self):
+        self.engine.expire_idle()
+
+    def publish_token(self):
+        directory = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AgentHotkey"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dest = directory / f"daemon-{self.server_port}.token"
+        temp = dest.with_suffix("." + secrets.token_hex(8))
+        with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            stream.write(self.token)
+        temp.replace(dest)
 
 
 class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
@@ -35,7 +55,23 @@ class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         LOGGER.info("%s - %s", self.address_string(), fmt % args)
 
+    timeout = 10
+
+    def _authorized(self):
+        self.close_connection = True
+        self.connection.settimeout(10)
+        host = self.headers.get("Host", "").lower()
+        allowed = {f"{h}:{self.server.server_port}" for h in ("127.0.0.1", "localhost", "[::1]")}
+        auth = self.headers.get("Authorization", "")
+        if (host not in allowed or "Origin" in self.headers or not auth.isascii()
+                or not secrets.compare_digest(auth, "Bearer " + self.server.token)):
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Local authorization required"})
+            return False
+        return True
+
     def do_GET(self) -> None:
+        if not self._authorized():
+            return
         path = self.path.split("?", 1)[0]
         if path == "/health":
             cfg = self.server.config  # type: ignore[attr-defined]
@@ -50,8 +86,14 @@ class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown route: {path}"})
 
     def do_POST(self) -> None:
+        if not self._authorized():
+            return
+        if self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Expected JSON with Content-Length"})
+            return
         path = self.path.split("?", 1)[0]
         if path == "/v1/shutdown":
+            self.server.engine.cancel()
             self._send_json(HTTPStatus.OK, {"ok": True, "status": "shutting_down"})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
@@ -61,6 +103,14 @@ class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
             return
 
         engine: AgentEngine = self.server.engine  # type: ignore[attr-defined]
+        rid = body.get("request_id")
+        if not isinstance(rid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", rid):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Missing or invalid request_id"})
+            return
+        if path == "/v1/agent/cancel":
+            found = engine.cancel(rid)
+            self._send_json(HTTPStatus.OK, {"ok": True, "active": found})
+            return
         if path == "/v1/agent":
             self._handle_agent(engine, body)
             return
@@ -72,13 +122,15 @@ class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
     def _handle_agent(self, engine: AgentEngine, body: dict[str, Any]) -> None:
         try:
             result = engine.run_turn(
-                prompt=str(body.get("prompt", "")),
+                prompt=body.get("prompt"),
+                request_id=body["request_id"],
+                timeout_s=body.get("timeout_s", 120),
                 session_id=body.get("session_id"),
                 auto_approve=body.get("auto_approve"),
-                window_hint=str(body.get("window_hint", "") or ""),
-                llm_base_url=str(body.get("llm_base_url", "") or ""),
-                llm_model=str(body.get("llm_model", "") or ""),
-                llm_api_key=str(body.get("llm_api_key", "") or ""),
+                window_hint=body.get("window_hint", ""),
+                llm_base_url=body.get("llm_base_url", ""),
+                llm_model=body.get("llm_model", ""),
+                llm_api_key=body.get("llm_api_key", ""),
             )
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
@@ -87,14 +139,15 @@ class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
             LOGGER.exception("Agent execution failed")
             self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
             return
-        self._send_json(HTTPStatus.OK, {"ok": True, **result.to_dict()})
+        self._send_result(result)
 
     def _handle_confirm(self, engine: AgentEngine, body: dict[str, Any]) -> None:
         try:
             result = engine.confirm_tool(
                 session_id=str(body.get("session_id", "")),
                 confirmation_id=str(body.get("confirmation_id", "")),
-                approved=bool(body.get("approved", False)),
+                approved=body.get("approved"),
+                request_id=body["request_id"],
                 rejection_reason=str(body.get("rejection_reason", "") or ""),
             )
         except ValueError as exc:
@@ -104,7 +157,11 @@ class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
             LOGGER.exception("Agent confirmation failed")
             self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
             return
-        self._send_json(HTTPStatus.OK, {"ok": True, **result.to_dict()})
+        self._send_result(result)
+
+    def _send_result(self, result):
+        ok = result.status in {"completed", "confirmation_required"}
+        self._send_json(HTTPStatus.OK, {"ok": ok, "error": "" if ok else result.reply, **result.to_dict()})
 
     def _read_json_body(self) -> dict[str, Any] | None:
         try:
@@ -127,10 +184,11 @@ class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(payload, ensure_ascii=True).encode("utf-8")
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -158,7 +216,8 @@ def create_daemon_server(
 def serve_forever(config: AgentHotkeyConfig) -> None:
     LOGGER.info("DPI awareness: %s", enable_dpi_awareness())
     server = create_daemon_server(config)
-    host, port = server.server_address
+    server.publish_token()
+    host, port = server.server_address[:2]
     LOGGER.info(
         "AgentHotkey daemon v%s listening on http://%s:%d (LLM: %s, model: %s, approve: %s)",
         __version__,
@@ -173,4 +232,5 @@ def serve_forever(config: AgentHotkeyConfig) -> None:
     except KeyboardInterrupt:
         LOGGER.info("AgentHotkey daemon stopped.")
     finally:
+        server.engine.cancel()
         server.server_close()

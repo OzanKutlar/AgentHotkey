@@ -5,17 +5,13 @@ A small Autohotkey library that adds an `Agent()` command that allows you to ask
 Mix fast, deterministic AutoHotkey steps (`Click`, `WinActivate`, `Send`, `Sleep`) with resilient vision-powered steps (`Agent(...)`) so your daily desktop automations survive UI redesigns and website updates.
 
 ```ahk
-Click, 246, 110
-WinActivate, ahk_exe WhatsApp.exe
-Agent("Press the family groupchat")
-Send, We're out of milk{Enter}
-Agent("Open the chat with 'Oğuz Bey'")
-message := Agent("Reply with the latest message that Oğuz Bey replied with")
-WinActivate, ahk_exe Calendar.exe
-Click, 1000, 1000
-Sleep, 200
-Agent("Please create the meeting relevant to the following message: " . message)
+Agent_Config({on_error: "return"})
+answer := Agent("Which window is active? Reply with only the application name.")
+if (Agent_LastResult().ok)
+    MsgBox, %answer%
 ```
+
+For a multi-step workflow see `examples/whatsapp_calendar_demo.ahk`. Check the window, recipient and result before sending anything.
 
 ---
 
@@ -152,7 +148,19 @@ or via CLI:
 python -m agenthotkey serve --port 18765
 ```
 
-To stop a background daemon from AHK, call `Agent_StopDaemon()`, or send `POST http://127.0.0.1:18765/v1/shutdown`.
+Use `Agent_StopDaemon()` to stop the server.
+
+### Upgrading to 0.2.0
+
+Stop the previous daemon before updating. Refresh copied installations with `install_lib.bat`, reload AHK scripts and restart the daemon. Editable installs only need the reload and restart.
+
+Every endpoint requires `Authorization: Bearer <token>`. The daemon rotates the token on startup and stores it in `%LOCALAPPDATA%\AgentHotkey\daemon-<port>.token`. The AHK client reads it automatically. Keep this file private. Other processes running as your Windows user may also read it. Use an explicit loopback HTTP URL and port. Browser-origin requests are rejected.
+
+Direct clients must send JSON with a unique `request_id` (16–80 ASCII letters, digits, underscore or hyphen) and reuse it for confirmation and cancellation. Pass `approved` as a JSON boolean. One workflow owns the desktop until completion, cancellation or deadline, including while awaiting approval. Busy requests fail. Idle sessions expire after 30 minutes.
+
+The deadline includes model calls, tools and approval time. Cancellation interrupts helper processes and discards late model replies. Already dispatched input cannot be undone. The provider may finish a request already in transit. A failed action stops the batch. Check the desktop manually on `observation_failed` before retrying. Empty replies, exhausted budgets and rejections are failures.
+
+The model receives window data, images and any clipboard data read by tools. Use a trusted provider. Switching endpoints requires a separate key and changing provider, model or key clears conversation history. Remote content may influence the model. Keep sensitive applications closed and supervise consequential actions. The window capture uses PrintWindow. Some accelerated or protected applications may return blank images. Verify capture before relying on automation. The tool `type_into_element` types single-line literal text. Use `send_keys` for key commands.
 
 ### Daemon HTTP Endpoints
 
@@ -161,6 +169,7 @@ To stop a background daemon from AHK, call `Agent_StopDaemon()`, or send `POST h
 | `/health` | `GET` | Health check and active LLM/config metadata |
 | `/v1/agent` | `POST` | Run an agent prompt (`prompt`, `auto_approve`, `session_id`, `window_hint`, optional LLM overrides) |
 | `/v1/agent/confirm` | `POST` | Approve or reject a gated tool call (`session_id`, `confirmation_id`, `approved`, `rejection_reason`) |
+| `/v1/agent/cancel` | `POST` | Cancel by `request_id` |
 | `/v1/shutdown` | `POST` | Gracefully shut down the loopback daemon |
 
 ---
@@ -189,11 +198,11 @@ Sets script-wide defaults (or returns a copy of the current configuration if cal
 | --- | --- | --- |
 | `daemon_url` | `"http://127.0.0.1:18765"` | Local AgentHotkey daemon URL |
 | `auto_start` | `true` | Automatically start the daemon hidden if not running |
-| `approve` | `"ui"` | Approval mode: `"ui"`, `"all"`, or `"ask"` |
+| `approve` | Inherit daemon | Approval mode: `"ui"`, `"all"`, or `"ask"` |
 | `on_confirm` | `"ask"` | When a gated action is hit: `"ask"` (Yes/No `MsgBox`) or `"reject"` |
 | `on_error` | `"throw"` | Error behavior: `"throw"`, `"return"` (returns `""`), or `"msgbox"` |
 | `keep_session` | `false` | `false` = fresh session per call (recommended); `true` = keep multi-turn memory |
-| `timeout_s` | `120` | HTTP request timeout in seconds |
+| `timeout_s` | `120` | Turn deadline in seconds (1–3600) |
 | `show_tray_tip` | `true` | Show running status in the script's tray icon hover text |
 | `llm_url` | `""` | Optional per-script LLM base URL override |
 | `model` | `""` | Optional per-script LLM model override |
@@ -217,11 +226,11 @@ Agent_Config({approve: "ui", timeout_s: 90, on_error: "msgbox"})
 
 ## Approval & Safety Modes
 
-Screen content (chat messages, emails, web pages) is treated as untrusted data to protect against prompt injection.
+The daemon sets the highest permitted level of automation. Clients may request a stricter mode. Configure the daemon itself for `all` to permit unrestricted automation.
 
-- **`"ui"` (default)**: Auto-approves normal desktop UI automation (`inspect_screen`, `click_element`, `type_into_element`, `scroll`, `move_mouse`, `list_windows`, `open_url`, `read_clipboard`, `write_clipboard`, focusing windows, safe app launches, and non-destructive keystrokes). Still asks via a native Windows Yes/No `MsgBox` before closing windows, launching arbitrary executables, or sending destructive key combos (`Alt+F4`, `Ctrl+W`, `Ctrl+Q`, `Win+R`, `Win+X`, `Delete`).
-- **`"all"`**: Auto-approves every tool call with zero confirmation prompts. Use only for trusted workflows.
-- **`"ask"` (server: `"none"`)**: Prompts via `MsgBox` before every click, typing action, launch, close, or URL.
+- **ui** allows routine UI actions. It gates closing windows, unfamiliar launches and non-routine keyboard commands. After reading desktop data it also gates URL opens, clipboard writes and launches.
+- **all** permits all tools without confirmation. Use only for trusted workflows.
+- **ask** (server `none`) confirms mutations, named window inspection and clipboard reads. The active window and window list may still be read.
 
 For fully unattended scripts that should abort rather than pop up a `MsgBox` if a high-risk action is attempted, set:
 
@@ -234,11 +243,16 @@ Agent_Config({approve: "ui", on_confirm: "reject"})
 ## Running Tests
 
 ```bat
-pytest tests/
-AutoHotkeyU64.exe tests\test_agent_lib.ahk
+python -m pip install -r requirements-dev.txt
+python -m pytest tests/
+AutoHotkeyU64.exe /CP65001 tests\test_agent_lib.ahk
 ```
 
 ---
+
+### Native verification
+
+On Windows use a disposable Notepad window with a recognizable line of text. Set `AGENTHOTKEY_TEST_CAPTURE=1` for an opt-in screenshot test with a non-sensitive window in focus. The test runs locally without a model. Verify the quick test on each display at its usual scale. Check that moving or closing the target prevents stale clicks. Test Escape during a delayed model reply, then verify no subsequent input occurs. Use a test clipboard value for Unicode read/write checks. Use a separate profile for live-provider tests.
 
 ## Troubleshooting
 

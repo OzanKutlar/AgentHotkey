@@ -1,5 +1,6 @@
 # AgentHotkey Windows 10/11 DPI-aware Screen Capture + Built-in Windows OCR
 param(
+    [long]$WindowHandle = 0,
     [int]$X = 0,
     [int]$Y = 0,
     [int]$Width = 0,
@@ -21,7 +22,9 @@ using System;
 using System.Runtime.InteropServices;
 public static class AgentHotkeyNative {
     [DllImport("user32.dll")]
-    public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+    public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")]
@@ -177,11 +180,19 @@ function Invoke-WindowsOcr {
     }
 }
 
-$bmp = New-Object System.Drawing.Bitmap($Width, $Height)
+$bmp = New-Object System.Drawing.Bitmap($Width, $Height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
 try {
     $gfx = [System.Drawing.Graphics]::FromImage($bmp)
     try {
-        $gfx.CopyFromScreen($X, $Y, 0, 0, (New-Object System.Drawing.Size($Width, $Height)))
+        if ($WindowHandle -eq 0) { throw "A target window is required" }
+        $dc = $gfx.GetHdc()
+        try {
+            if (-not [AgentHotkeyNative]::PrintWindow([IntPtr]$WindowHandle, $dc, 2)) {
+                throw "Window cannot be captured"
+            }
+        } finally {
+            $gfx.ReleaseHdc($dc)
+        }
     } finally {
         $gfx.Dispose()
     }

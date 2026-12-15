@@ -101,3 +101,9 @@ def plan_typing_delay_ms(unit_count: int, human_typing: bool) -> int:
     if unit_count <= 250:
         return 10
     return 5
+
+
+def literal_units(text: str) -> list[str]:
+    if not text or len(text) > MAX_TEXT_CHARS or any(ord(ch) < 32 for ch in text):
+        raise ValueError("Expected single-line literal text")
+    return [_escape_literal_char(ch) for ch in text]

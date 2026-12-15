@@ -12,6 +12,13 @@ from typing import Any
 import uuid
 
 import httpx
+import copy
+import hashlib
+import queue
+import contextvars
+from agenthotkey.runtime import Budget, Stopped, check, current
+from agenthotkey.config import endpoint
+from agenthotkey.ahk_payload import build_send_units
 
 from agenthotkey.config import AgentHotkeyConfig, normalize_approve_mode
 from agenthotkey.desktop_tools import DesktopToolbox
@@ -31,11 +38,6 @@ IMAGE_PRUNED_STUB = "[Earlier screenshot removed from context to save memory]"
 SNAPSHOT_STUB_NOTE = "older screen snapshot pruned"
 
 THINK_TAG_PATTERN = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
-DESTRUCTIVE_AHK_PATTERN = re.compile(
-    r"\{(?:!F4|\^w|\^q|#r|#x|Delete|Alt\s+down)\}",
-    re.IGNORECASE,
-)
-
 SNAPSHOT_TOOLS = frozenset({"inspect_screen", "click_element", "type_into_element", "scroll", "move_mouse"})
 SCREEN_READING_TOOLS = SNAPSHOT_TOOLS | frozenset({"read_clipboard"})
 PASSIVE_SCREEN_TOOLS = frozenset({"inspect_screen"})
@@ -66,14 +68,13 @@ SYSTEM_PROMPT = (
     "3. TARGETING ELEMENTS: Never guess raw `x`/`y` pixel coordinates. For labeled text, prefer "
     "`element_id` from the latest snapshot. For icons, buttons, checkboxes, or empty input/typing "
     "areas that have no OCR text, pass `box_2d` [y1, x1, y2, x2] normalized to 0-1000 (top-left "
-    "origin, y first) measured on the latest screenshot along with a short `label`. If a call "
-    "returns `ambiguous` or `no_match`, pick from `candidates`, scroll to reveal the target, or "
-    "use `box_2d`; if it returns `stale_snapshot`, call `inspect_screen` again.\n"
+    "origin, y first) measured on the latest screenshot along with a short `label`. "
+    "Do not batch dependent actions. A failed tool ends the turn.\n"
     "4. SCROLLING & HOVERING: The mouse wheel scrolls whatever panel is under the cursor. To "
     "scroll a sidebar, chat list, dropdown, or inner pane instead of the main content, AIM "
     "`scroll` at it using an `element_id` inside that panel or its `box_2d`. Use `move_mouse` "
     "to hover menus or tooltips without clicking.\n"
-    "5. KEYSTROKES (`send_keys` / `type_into_element`): Use AutoHotkey brace tokens for special "
+    "5. type_into_element only types literal single-line text. For send_keys use AutoHotkey brace tokens for special "
     "keys and combined modifiers (^ = Ctrl, + = Shift, ! = Alt, # = Win): {Enter}, {Tab}, "
     "{Backspace}, {Delete}, {Esc}, {Up}, {Down}, {Left}, {Right}, {^Enter} (Ctrl+Enter), "
     "{+Enter} (Shift+Enter), {^Tab}, {^+Tab}, {^a}, {^c}, {^v}, {^s}, {^f}, {^z}, {!F4}. "
@@ -189,14 +190,14 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "type_into_element",
             "description": (
-                "Click an element (element_id or box_2d) to focus it, then type text (AHK brace tokens like "
-                "{Enter} or {^a} are allowed). Returns an updated 'after' snapshot and screenshot."
+                "Click an element (element_id or box_2d) to focus it, then type literal text (key tokens like "
+                "{Enter} or {^a} are typed literally). Returns an updated 'after' snapshot and screenshot."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     **_TARGET_PROPERTIES,
-                    "text": {"type": "string", "description": "Text and/or AHK brace tokens to type."},
+                    "text": {"type": "string", "description": "Literal single-line text."},
                 },
                 "required": ["text"],
             },
@@ -360,6 +361,10 @@ class AgentSession:
     enable_thinking: bool = True
     screen_tainted: bool = False
     consecutive_screen_reads: int = 0
+    budget: Budget | None = None
+    provider: tuple = ()
+    prompt_message: dict = field(default_factory=dict)
+    checkpoint: list = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
 
 
@@ -446,6 +451,48 @@ def summarize_tool_call(tool_name: str, arguments: dict[str, Any]) -> str:
     return tool_name
 
 
+def validate_tool(name, args):
+    schema = next((t["function"]["parameters"] for t in AGENT_TOOLS if t["function"]["name"] == name), None)
+    if schema is None:
+        raise ValueError("Unknown desktop tool")
+
+    def validate(value, rule):
+        kind = rule["type"]
+        expected = {"object": dict, "array": list, "string": str, "integer": int,
+                    "boolean": bool, "number": (float, int)}[kind]
+        if not isinstance(value, expected) or (kind != "boolean" and isinstance(value, bool)):
+            raise ValueError(f"Invalid {name} argument type")
+        if "enum" in rule and value not in rule["enum"]:
+            raise ValueError(f"Invalid {name} option")
+        if kind == "object":
+            props = rule["properties"]
+            if set(value) - set(props) or set(rule.get("required", [])) - set(value):
+                raise ValueError(f"Missing or unknown arguments for {name}")
+            for k, v in value.items():
+                validate(v, props[k])
+        if kind == "array":
+            if not rule.get("minItems", 1) <= len(value) <= rule.get("maxItems", 25):
+                raise ValueError("Invalid array size")
+            for item in value:
+                validate(item, rule["items"])
+        if kind == "string" and chr(0) in value:
+            raise ValueError("Embedded NUL")
+    validate(args, schema)
+    if name in {"click_element", "move_mouse", "scroll", "type_into_element"}:
+        if ("x" in args) != ("y" in args):
+            raise ValueError("Supply both coordinates")
+        targets = sum(bool(args.get(k)) for k in ("element_id", "target_text", "box_2d")) + int("x" in args)
+        if targets > 1 or (targets == 0 and name != "scroll"):
+            raise ValueError("Supply one unambiguous target")
+    if name == "send_keys":
+        for step in args["steps"]:
+            if any(ord(c) < 32 and c not in "\t\r\n" for c in step["text"]):
+                raise ValueError("Unsupported control character")
+            build_send_units(step["text"])
+    if name == "type_into_element" and any(ord(c) < 32 for c in args["text"]):
+        raise ValueError("Use send_keys for control keys")
+
+
 def check_confirmation_required(
     tool_name: str,
     arguments: dict[str, Any],
@@ -457,6 +504,10 @@ def check_confirmation_required(
         return False, ""
 
     # Always safe read-only / inspection tools
+    if mode == "none" and tool_name == "inspect_screen" and arguments.get("window_query"):
+        return True, summarize_tool_call(tool_name, arguments) + "?"
+    if mode == "none" and tool_name == "read_clipboard":
+        return True, "Share clipboard contents with the model?"
     if tool_name in ("inspect_screen", "list_windows", "read_clipboard"):
         return False, ""
 
@@ -472,12 +523,18 @@ def check_confirmation_required(
                 return True, f"Launch application '{target}'?"
             if mode == "none":
                 return True, f"Launch application '{target}'?"
-        return False, ""
+        return (True, f"Focus {target}?") if mode == "none" else (False, "")
 
     if tool_name == "send_keys":
         combined = _flatten_steps(arguments)
-        flagged = bool(arguments.get("requires_confirmation", False))
-        destructive = DESTRUCTIVE_AHK_PATTERN.search(combined) is not None
+        flagged = arguments.get("requires_confirmation", False)
+        # Approve only known navigation keys and ordinary escaped characters automatically.
+        safe = {"{enter}", "{tab}", "{esc}", "{escape}", "{space}", "{left}", "{right}",
+                "{up}", "{down}", "{home}", "{end}", "{pgup}", "{pgdn}", "^a", "^c",
+                "{!}", "{+}", "{^}", "{#}", "{{}", "{}}"}
+        destructive = any(len(unit) != 1 and unit.lower() not in safe
+                          for step in arguments.get("steps", [])
+                          for unit in build_send_units(step["text"]))
         if flagged or destructive:
             return True, f"Run potentially destructive keystrokes: {_shorten(combined)}?"
         if mode == "none":
@@ -488,7 +545,7 @@ def check_confirmation_required(
         return False, ""
 
     # Strict 'none' / 'ask' mode gates every remaining desktop mutation
-    if tool_name in ("click_element", "type_into_element", "open_url", "write_clipboard"):
+    if tool_name in ("click_element", "type_into_element", "open_url", "write_clipboard", "scroll", "move_mouse"):
         return True, f"{summarize_tool_call(tool_name, arguments)}?"
     return False, ""
 
@@ -573,156 +630,223 @@ class AgentEngine:
         self.config = config
         self.toolbox = toolbox
         self._sessions: dict[str, AgentSession] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._active = None
+        self._busy = False
+        self._closed = False
+        self._retired = {}
 
-    def run_turn(
-        self,
-        prompt: str,
-        session_id: str | None = None,
-        auto_approve: str | None = None,
-        window_hint: str = "",
-        llm_base_url: str = "",
-        llm_model: str = "",
-        llm_api_key: str = "",
-    ) -> AgentTurnResult:
-        clean_prompt = str(prompt or "").strip()
-        if not clean_prompt:
+    def _release(self, success=False):
+        session = self._active
+        if session:
+            self._retired[session.budget.request_id] = time.monotonic() + 3600
+            if not success:
+                session.messages = session.checkpoint
+            session.updated_at = time.time()
+            session.checkpoint = []
+            session.pending_confirmation = None
+            session.pending_images.clear()
+            session.llm_api_key = ""
+            self.toolbox.reset_capture()
+        self._active = None
+        self._busy = False
+
+    def cancel(self, request_id=None):
+        with self._lock:
+            if request_id is None:
+                self._closed = True
+            else:
+                self._retired[request_id] = time.monotonic() + 3600
+            session = self._active
+            if not session or request_id not in (None, session.budget.request_id):
+                return False
+            session.budget.cancelled.set()
+            if not self._busy:
+                self._release()
+            return True
+
+    def _expire(self):
+        now = time.monotonic()
+        self._retired = {k: v for k, v in self._retired.items() if v > now}
+        if self._active and not self._busy and self._active.budget.deadline <= now:
+            self._release()
+        if self._closed:
+            raise ValueError("Daemon stopping")
+
+    def expire_idle(self):
+        with self._lock:
+            if not self._closed:
+                self._expire()
+            cutoff = time.time() - 1800
+            for sid, session in list(self._sessions.items()):
+                if session is not self._active and session.updated_at < cutoff:
+                    del self._sessions[sid]
+
+    def run_turn(self, prompt, session_id=None, auto_approve=None, window_hint="",
+                 llm_base_url="", llm_model="", llm_api_key="", request_id="", timeout_s=120):
+        if not all(isinstance(v, str) for v in (window_hint, llm_base_url, llm_model, llm_api_key, request_id)):
+            raise ValueError("Invalid agent request fields")
+        if session_id is not None and (not isinstance(session_id, str) or len(session_id) > 128):
+            raise ValueError("Invalid session ID")
+        if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Agent prompt must not be empty")
+        if type(timeout_s) not in (int, float) or not 1 <= timeout_s <= 3600:
+            raise ValueError("timeout_s must be 1..3600")
+        url = endpoint(llm_base_url or self.config.llm_base_url)
+        model = (llm_model or self.config.llm_model).strip()
+        if not model:
+            raise ValueError("Missing model")
+        default_key = self.config.llm_api_key if url == endpoint(self.config.llm_base_url) else "local"
+        key = (llm_api_key or default_key).strip() or "local"
+        modes = ["none", "ui", "all"]
+        mode = self.config.auto_approve if auto_approve is None else normalize_approve_mode(auto_approve, "")
+        if mode not in modes:
+            raise ValueError("Invalid approval mode")
+        mode = modes[min(modes.index(mode), modes.index(self.config.auto_approve))]
+        rid = request_id or uuid.uuid4().hex
+        with self._lock:
+            self._expire()
+            if self._active or rid in self._retired:
+                raise ValueError("Desktop busy or request ID already used")
+            session = self._get_or_create_session(session_id)
+            provider = (url, model, hashlib.sha256(key.encode()).digest())
+            if session.provider != provider:
+                session.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+            session.provider = provider
+            session.llm_base_url, session.llm_model, session.llm_api_key = url, model, key
+            session.auto_approve = mode
+            session.enable_thinking = self.config.enable_thinking
+            session.budget = Budget(rid, time.monotonic() + timeout_s, remaining_steps=MAX_TOOL_ITERATIONS)
+            session.checkpoint = copy.deepcopy(session.messages)
+            session.thinking_chunks.clear()
+            session.tool_records.clear()
+            session.pending_images.clear()
+            session.consecutive_screen_reads = 0
+            session.screen_tainted = len(session.messages) > 1
+            hint = f"[Target window hint: {window_hint.strip()}] " if window_hint.strip() else ""
+            session.prompt_message = {"role": "user", "content": hint + prompt.strip()}
+            session.messages.append(session.prompt_message)
+            self.toolbox.reset_capture()
+            self._active = session
+            self._busy = True
+        return self._drive(session)
 
-        session = self._get_or_create_session(session_id)
-        session.auto_approve = normalize_approve_mode(auto_approve, self.config.auto_approve)
-        session.llm_base_url = (llm_base_url or self.config.llm_base_url).strip().rstrip("/")
-        session.llm_model = (llm_model or self.config.llm_model).strip()
-        session.llm_api_key = (llm_api_key or self.config.llm_api_key).strip() or "local"
-        session.enable_thinking = self.config.enable_thinking
-        session.thinking_chunks.clear()
-        session.tool_records.clear()
-        session.pending_images.clear()
-        session.pending_confirmation = None
-        session.screen_tainted = False
-        session.consecutive_screen_reads = 0
+    def confirm_tool(self, session_id, confirmation_id, approved, rejection_reason="", request_id=None):
+        if type(approved) is not bool:
+            raise ValueError("approved must be a JSON boolean")
+        with self._lock:
+            self._expire()
+            session = self._active
+            if (self._busy or not session or session.session_id != session_id
+                    or request_id not in (None, session.budget.request_id)
+                    or not session.pending_confirmation
+                    or session.pending_confirmation.confirmation_id != confirmation_id):
+                raise ValueError("No matching pending tool confirmation")
+            self._busy = True
+            pending = session.pending_confirmation
+            session.pending_confirmation = None
+            self._drop_pending_record(session)
+        return self._drive(session, pending, approved)
 
-        clean_hint = str(window_hint or "").strip()
-        user_text = f"[Target window hint: {clean_hint}] {clean_prompt}" if clean_hint else clean_prompt
-        session.messages.append({"role": "user", "content": user_text})
-        self._trim_messages(session)
-        return self._run_loop(session)
+    def _drive(self, session, pending=None, approved=False):
+        token = current.set(session.budget)
+        result = None
+        try:
+            check()
+            if pending:
+                if not approved:
+                    session.tool_records.append(ToolCallRecord(pending.tool_name, "rejected", pending.description))
+                    result = self._build_result(session, "rejected", "Action rejected")
+                else:
+                    result = self._process_tool_batch(session, pending.remaining_tool_calls, pending)
+            if result is None:
+                result = self._run_loop(session)
+            check()
+        except Stopped as exc:
+            result = self._build_result(session, str(exc), str(exc))
+        finally:
+            current.reset(token)
+            with self._lock:
+                if result and session.budget.cancelled.is_set():
+                    result = self._build_result(session, "cancelled", "cancelled")
+                if result and result.status == "confirmation_required":
+                    self._busy = False
+                else:
+                    self._release(result is not None and result.status == "completed")
+        return result
 
-    def confirm_tool(
-        self,
-        session_id: str,
-        confirmation_id: str,
-        approved: bool,
-        rejection_reason: str = "",
-    ) -> AgentTurnResult:
-        session = self._get_existing_session(session_id)
-        pending = session.pending_confirmation
-        if pending is None or pending.confirmation_id != confirmation_id:
-            raise ValueError("No matching pending tool confirmation for this session")
-        session.pending_confirmation = None
-        self._drop_pending_record(session)
-
-        if approved:
-            output = self._execute_tool(session, pending.tool_name, pending.arguments)
-            session.messages.append({
-                "role": "tool",
-                "tool_call_id": pending.tool_call_id,
-                "name": pending.tool_name,
-                "content": json.dumps(output),
-            })
-            gate_hit = self._process_tool_batch(session, pending.remaining_tool_calls)
-            if gate_hit is not None:
-                return gate_hit
-        else:
-            clean_reason = str(rejection_reason or "").strip()[:500]
-            summary = summarize_tool_call(pending.tool_name, pending.arguments)
-            session.tool_records.append(ToolCallRecord(pending.tool_name, "rejected", f"Rejected: {summary}"))
-            err = f"User rejected the action ({clean_reason})." if clean_reason else "User rejected the action."
-            session.messages.append({
-                "role": "tool",
-                "tool_call_id": pending.tool_call_id,
-                "name": pending.tool_name,
-                "content": json.dumps({"ok": False, "rejected_by_user": True, "error": err}),
-            })
-            for skipped in pending.remaining_tool_calls:
-                sid = str(skipped.get("id") or uuid.uuid4().hex[:8])
-                sname = str((skipped.get("function") or {}).get("name") or "unknown")
-                session.messages.append({
-                    "role": "tool",
-                    "tool_call_id": sid,
-                    "name": sname,
-                    "content": json.dumps({"ok": False, "skipped": True}),
-                })
-
-        return self._run_loop(session)
-
-    def _run_loop(self, session: AgentSession) -> AgentTurnResult:
-        last_reply = ""
-        for _step in range(MAX_TOOL_ITERATIONS):
+    def _run_loop(self, session):
+        for _ in range(session.budget.remaining_steps):
+            check()
+            session.budget.remaining_steps -= 1
             self._flush_pending_images(session)
-            assistant_msg = self._request_chat_completion(session)
-            thought, clean_content = extract_thinking_and_content(assistant_msg)
+            self._trim_messages(session)
+            msg = self._wait_for_model(session)
+            check()
+            thought, content = extract_thinking_and_content(msg)
             if thought:
                 session.thinking_chunks.append(thought)
-            if clean_content:
-                last_reply = clean_content
+            calls = msg.get("tool_calls")
+            if calls is not None and not isinstance(calls, list):
+                raise ValueError("Invalid tool_calls")
+            if not calls:
+                if not content or not isinstance(msg.get("content"), str) or "<think>" in content.lower():
+                    return self._build_result(session, "empty_response", "Missing final model reply")
+                session.messages.append({"role": "assistant", "content": content})
+                self._trim_messages(session)
+                return self._build_result(session, "completed", content)
+            if len(calls) > 8:
+                return self._build_result(session, "batch_limit", "Too many calls in one batch")
+            normalized = []
+            ids = set()
+            for call in calls:
+                fn = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(fn, dict):
+                    raise ValueError("Malformed tool call")
+                name = fn.get("name")
+                args = self._parse_arguments(fn.get("arguments"))
+                validate_tool(name, args)
+                cid = call.get("id") or uuid.uuid4().hex
+                if not isinstance(cid, str) or cid in ids:
+                    raise ValueError("Invalid or duplicate call ID")
+                ids.add(cid)
+                normalized.append({"id": cid, "type": "function", "function": {
+                    "name": name, "arguments": json.dumps(args, allow_nan=False)}})
+            session.messages.append({"role": "assistant", "content": content, "tool_calls": normalized})
+            result = self._process_tool_batch(session, normalized)
+            if result:
+                return result
+        return self._build_result(session, "iteration_limit", "No final reply within step budget")
 
-            tool_calls = assistant_msg.get("tool_calls")
-            if not isinstance(tool_calls, list) or not tool_calls:
-                session.messages.append({"role": "assistant", "content": clean_content})
-                return self._build_result(session, "completed", last_reply or "Done.")
-
-            session.messages.append({
-                "role": "assistant",
-                "content": clean_content or "",
-                "tool_calls": tool_calls,
-            })
-            gate_hit = self._process_tool_batch(session, tool_calls)
-            if gate_hit is not None:
-                return gate_hit
-
-        return self._build_result(session, "completed", last_reply or "Completed maximum tool steps.")
-
-    def _process_tool_batch(self, session: AgentSession, tool_calls: list[dict[str, Any]]) -> AgentTurnResult | None:
-        for idx, raw_tc in enumerate(tool_calls):
-            tc = raw_tc if isinstance(raw_tc, dict) else {}
-            tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
-            fn_obj = tc.get("function") or {}
-            tool_name = str(fn_obj.get("name") or "").strip()
-            arguments = self._parse_arguments(fn_obj.get("arguments"))
-
-            repeated = self._check_repeated_screen_read(session, tool_name)
-            if repeated is not None:
-                session.messages.append({
-                    "role": "tool",
-                    "tool_call_id": tc_id,
-                    "name": tool_name,
-                    "content": json.dumps(repeated),
-                })
-                continue
-
-            needs_confirm, description = check_confirmation_required(tool_name, arguments, session.auto_approve)
-            if needs_confirm:
-                session.pending_confirmation = PendingConfirmation(
-                    confirmation_id=uuid.uuid4().hex[:12],
-                    tool_call_id=tc_id,
-                    tool_name=tool_name,
-                    arguments=arguments,
-                    description=description,
-                    remaining_tool_calls=tool_calls[idx + 1 :],
-                )
-                session.tool_records.append(
-                    ToolCallRecord(tool_name, "pending_confirmation", f"Waiting approval: {summarize_tool_call(tool_name, arguments)}")
-                )
-                return self._build_result(session, "confirmation_required", description)
-
-            output = self._execute_tool(session, tool_name, arguments)
-            session.messages.append({
-                "role": "tool",
-                "tool_call_id": tc_id,
-                "name": tool_name,
-                "content": json.dumps(output),
-            })
+    def _process_tool_batch(self, session, calls, pending=None):
+        if pending:
+            calls = [{"id": pending.tool_call_id, "function": {
+                "name": pending.tool_name, "arguments": pending.arguments}}] + calls
+        for i, call in enumerate(calls):
+            check()
+            name = call["function"]["name"]
+            args = self._parse_arguments(call["function"]["arguments"])
+            output = self._check_repeated_screen_read(session, name)
+            if output is None:
+                gate, desc = check_confirmation_required(name, args, session.auto_approve)
+                if session.screen_tainted and session.auto_approve == "ui" and (
+                        name in {"write_clipboard", "open_url"} or
+                        (name == "manage_window" and args.get("action") == "launch_app")):
+                    gate, desc = True, summarize_tool_call(name, args) + "?"
+                if gate and not (pending and i == 0):
+                    session.pending_confirmation = PendingConfirmation(
+                        uuid.uuid4().hex, call["id"], name, args, desc, calls[i+1:])
+                    session.tool_records.append(ToolCallRecord(name, "pending_confirmation", desc))
+                    return self._build_result(session, "confirmation_required", desc)
+                output = self._execute_tool(session, name, args)
+            check()
+            session.messages.append({"role": "tool", "tool_call_id": call["id"], "name": name,
+                                     "content": json.dumps(output)})
+            if output.get("ok") is not True or output.get("observation_failed"):
+                observed = output.get("observation_failed")
+                detail = "Action dispatched, observation failed. Verify manually before retrying." if observed else (
+                    output.get("error") or output.get("message") or output.get("reason") or "Tool failed")
+                return self._build_result(session, "observation_failed" if observed else "tool_error", str(detail))
         return None
 
     def _execute_tool(self, session: AgentSession, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -732,6 +856,7 @@ class AgentEngine:
         if tool_name in SCREEN_READING_TOOLS:
             session.screen_tainted = True
         try:
+            check()
             raw_result = self.toolbox.dispatch(tool_name, arguments)
             cleaned, attachment = extract_image_attachment(tool_name, raw_result)
             if attachment is not None:
@@ -741,10 +866,38 @@ class AgentEngine:
                 ToolCallRecord(tool_name, "ok" if ok else "error", summary if ok else f"{summary} (not done)")
             )
             return cleaned
+        except Stopped:
+            raise
         except Exception as exc:
             LOGGER.warning("Tool '%s' failed: %s", tool_name, exc)
             session.tool_records.append(ToolCallRecord(tool_name, "error", f"{summary} (failed)"))
             return {"ok": False, "error": str(exc)}
+
+    def _wait_for_model(self, session):
+        # The HTTP worker owns a frozen copy and has no desktop dispatch path.
+        view = copy.copy(session)
+        view.messages = copy.deepcopy(session.messages)
+        replies = queue.Queue(maxsize=1)
+        def fetch():
+            try:
+                replies.put(self._request_chat_completion(view))
+            except Exception as exc:
+                replies.put(exc)
+        context = contextvars.copy_context()
+        threading.Thread(target=context.run, args=(fetch,), daemon=True).start()
+        for _ in range(72001):
+            check()
+            try:
+                reply = replies.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            check()
+            if isinstance(reply, Exception):
+                raise reply
+            if not isinstance(reply, dict):
+                raise ValueError("Invalid model response")
+            return reply
+        raise Stopped("timeout")
 
     def _request_chat_completion(self, session: AgentSession) -> dict[str, Any]:
         url = f"{session.llm_base_url}/chat/completions"
@@ -762,12 +915,16 @@ class AgentEngine:
         if session.enable_thinking:
             thinking_payload["chat_template_kwargs"] = {"enable_thinking": True}
 
-        with httpx.Client(timeout=LLM_TIMEOUT_S) as client:
+        check()
+        remaining = max(.1, session.budget.deadline - time.monotonic())
+        with httpx.Client(timeout=min(LLM_TIMEOUT_S, remaining), trust_env=False) as client:
             try:
                 response = client.post(url, headers=headers, json=thinking_payload)
                 if response.status_code == 400 and session.enable_thinking:
+                    check()
                     response = client.post(url, headers=headers, json=base_payload)
             except httpx.HTTPError as exc:
+                check()
                 raise RuntimeError(
                     f"Could not reach vision LLM at {url}. Check that your LLM server is running: {exc}"
                 ) from exc
@@ -779,8 +936,10 @@ class AgentEngine:
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise RuntimeError("LLM returned an empty choices list")
+        if not isinstance(choices[0], dict) or choices[0].get("finish_reason") not in (None, "stop", "tool_calls"):
+            raise ValueError("Incomplete or unsupported model completion")
         message = choices[0].get("message")
-        if not isinstance(message, dict):
+        if not isinstance(message, dict) or (choices[0].get("finish_reason") == "tool_calls" and not message.get("tool_calls")):
             raise RuntimeError("LLM response is missing message object")
         return message
 
@@ -808,6 +967,7 @@ class AgentEngine:
     def _flush_pending_images(session: AgentSession) -> None:
         if not session.pending_images:
             return
+        session.pending_images = session.pending_images[-MAX_IMAGES_IN_CONTEXT:]
         keep = max(0, MAX_IMAGES_IN_CONTEXT - len(session.pending_images))
         prune_old_images_in_messages(session.messages, keep_count=keep)
         session.messages.append(build_image_user_message(session.pending_images))
@@ -850,14 +1010,6 @@ class AgentEngine:
             self._sessions[new_id] = session
             return session
 
-    def _get_existing_session(self, session_id: str) -> AgentSession:
-        with self._lock:
-            session = self._sessions.get(str(session_id or "").strip())
-            if session is None:
-                raise ValueError(f"Session '{session_id}' not found or expired")
-            session.updated_at = time.time()
-            return session
-
     @staticmethod
     def _trim_messages(session: AgentSession) -> None:
         if len(session.messages) <= MAX_SESSION_MESSAGES:
@@ -868,6 +1020,12 @@ class AgentEngine:
         while start < len(recent) and recent[start].get("role") == "tool":
             start += 1
         session.messages = [system_msg] + recent[start:]
+        if not any(m.get("role") == "user" and isinstance(m.get("content"), str) for m in recent[start:]):
+            session.messages.insert(1, session.prompt_message)
+            while len(session.messages) > MAX_SESSION_MESSAGES:
+                session.messages.pop(2)
+                while len(session.messages) > 2 and session.messages[2].get("role") == "tool":
+                    session.messages.pop(2)
 
     @staticmethod
     def _parse_arguments(raw_args: Any) -> dict[str, Any]:
@@ -880,7 +1038,7 @@ class AgentEngine:
                     return parsed
             except json.JSONDecodeError:
                 LOGGER.warning("Invalid JSON tool arguments: %s", raw_args[:120])
-        return {}
+        raise ValueError("Expected JSON object for tool arguments")
 
     @staticmethod
     def _build_result(session: AgentSession, status: str, reply: str) -> AgentTurnResult:
