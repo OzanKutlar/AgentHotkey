@@ -413,17 +413,24 @@ Agent__HttpRequest(method, url, bodyStr, timeoutS) {
             req.Send()
         }
 
-        maxPolls := Max(10, Ceil(timeoutS * 10) + 5)
+        ; WinHttp WaitForResponse coerces timeout to integer seconds, so poll with 0 + Sleep
+        startTick := A_TickCount
+        maxPolls := Max(10, Ceil(timeoutMs / 50) + 10)
         done := false
         Loop, %maxPolls% {
             if (state.cancel_requested) {
                 try req.Abort()
                 return {ok: false, status: 0, body: "", error: "Agent request cancelled."}
             }
-            if (req.WaitForResponse(0.1)) {
+            if (req.WaitForResponse(0)) {
                 done := true
                 break
             }
+            elapsed := A_TickCount - startTick
+            if (elapsed >= timeoutMs || elapsed < 0) {
+                break
+            }
+            Sleep, 50
         }
         if (!done) {
             try req.Abort()
