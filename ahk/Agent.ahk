@@ -338,7 +338,7 @@ Agent__EnsureDaemon(cfg, ByRef errOut) {
     errOut := ""
     healthUrl := Agent__NormalizeHttpUrl(cfg.daemon_url) . "/health"
     probe := Agent__HttpRequest("GET", healthUrl, "", 1.5)
-    if (state.cancel_requested)
+    if (Agent__State().cancel_requested)
         throw Exception("Cancelled")
     if (probe.ok && probe.status = 200) {
         info := Agent__JsonDecode(probe.body)
@@ -386,7 +386,7 @@ Agent__EnsureDaemon(cfg, ByRef errOut) {
                 return true
         }
     }
-    errOut := "Timed out waiting for AgentHotkey daemon to start at " . cfg.daemon_url . ". Run run_daemon.bat to inspect startup logs."
+    errOut := "Timed out waiting for AgentHotkey daemon to start at " . cfg.daemon_url . ". An older daemon or another process may already be using port " . port . ". Stop it or run run_daemon.bat to inspect startup logs."
     return false
 }
 

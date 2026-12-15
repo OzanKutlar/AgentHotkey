@@ -13,7 +13,7 @@ import pytest
 from agenthotkey.agent_engine import AgentEngine, check_confirmation_required
 from agenthotkey.ahk_payload import literal_units
 from agenthotkey.config import AgentHotkeyConfig, load_config
-from agenthotkey.daemon import create_daemon_server
+from agenthotkey.daemon import create_daemon_server, serve_forever, stop_daemon, token_path_for_port
 from agenthotkey.desktop_tools import DesktopToolbox
 from agenthotkey.runtime import Budget, Stopped, current, run_helper
 from agenthotkey.screen_elements import build_elements, box_2d_to_region_point, staleness_reason
@@ -277,6 +277,46 @@ def test_native_pointer_sizes():
         kernel.GlobalUnlock(handle)
     finally:
         assert not kernel.GlobalFree(handle)
+
+
+def test_daemon_token_cleanup_on_shutdown(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    with create_daemon_server(AgentHotkeyConfig(port=0)) as server:
+        server.publish_token()
+        tpath = token_path_for_port(server.server_port)
+        assert tpath.is_file()
+        server.remove_token()
+        assert not tpath.exists()
+
+        tpath.write_text("0" * 64, encoding="utf-8")
+        server.remove_token()
+        assert tpath.is_file()
+
+
+def test_serve_forever_handles_port_in_use_cleanly():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        port = occupied.getsockname()[1]
+        assert serve_forever(AgentHotkeyConfig(host="127.0.0.1", port=port)) == 1
+
+
+def test_stop_daemon_shuts_down_running_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    with create_daemon_server(AgentHotkeyConfig(port=0)) as server:
+        server.publish_token()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            ok, msg = stop_daemon("127.0.0.1", server.server_port)
+            assert ok is True
+            assert "Stopped" in msg
+            thread.join(timeout=3.0)
+            assert not thread.is_alive()
+        finally:
+            server.shutdown()
+            server.remove_token()
+            thread.join(timeout=2.0)
 
 
 @pytest.mark.skipif(os.name != "nt" or os.getenv("AGENTHOTKEY_TEST_CAPTURE") != "1",

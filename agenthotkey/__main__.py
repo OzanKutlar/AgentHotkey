@@ -11,7 +11,7 @@ import sys
 
 from agenthotkey.agent_engine import AgentEngine
 from agenthotkey.config import load_config, normalize_approve_mode, endpoint
-from agenthotkey.daemon import serve_forever
+from agenthotkey.daemon import serve_forever, stop_daemon
 from agenthotkey.desktop_tools import DesktopToolbox, enable_dpi_awareness
 
 
@@ -29,6 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument("--host", default=None, help="Loopback host (default: 127.0.0.1)")
     serve_p.add_argument("--port", type=int, default=None, help="Port (default: 18765)")
     serve_p.add_argument("--approve", default=None, choices=("ui", "all", "none", "ask"))
+
+    stop_p = sub.add_parser("stop", help="Stop a running local AgentHotkey daemon")
+    stop_p.add_argument("--host", default=None, help="Loopback host (default: 127.0.0.1)")
+    stop_p.add_argument("--port", type=int, default=None, help="Port (default: 18765)")
 
     run_p = sub.add_parser("run", help="Execute a single AgentHotkey prompt from the terminal")
     run_p.add_argument("prompt", help="Natural-language prompt to execute")
@@ -67,8 +71,18 @@ def main(argv: list[str] | None = None) -> int:
             cfg = replace(cfg, port=int(args.port))
         if getattr(args, "approve", None):
             cfg = replace(cfg, auto_approve=normalize_approve_mode(args.approve, cfg.auto_approve))
-        serve_forever(cfg)
-        return 0
+        return serve_forever(cfg)
+
+    if command == "stop":
+        host = args.host.strip() if getattr(args, "host", None) else cfg.host
+        port = cfg.port
+        if getattr(args, "port", None) is not None:
+            if not 1 <= args.port <= 65535:
+                parser.error("port must be 1..65535")
+            port = int(args.port)
+        ok, message = stop_daemon(host=host, port=port)
+        print(message)
+        return 0 if ok else 1
 
     if command == "run":
         enable_dpi_awareness()

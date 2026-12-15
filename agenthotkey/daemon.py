@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import http.client
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -24,6 +26,22 @@ MAX_BODY_BYTES = 1_048_576
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+def token_path_for_port(port: int) -> Path:
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AgentHotkey" / f"daemon-{port}.token"
+
+
+def _is_addr_in_use(exc: OSError) -> bool:
+    return exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) == 10048
+
+
+def _is_port_actively_listening(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
 class AgentHotkeyHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = False
     daemon_threads = True
@@ -36,17 +54,29 @@ class AgentHotkeyHTTPServer(ThreadingHTTPServer):
         self.token = secrets.token_hex(32)
         super().__init__(server_address, AgentHotkeyRequestHandler)
 
+    def server_bind(self) -> None:
+        if os.name == "nt" and not self.allow_reuse_address and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def service_actions(self):
         self.engine.expire_idle()
 
     def publish_token(self):
-        directory = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AgentHotkey"
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        dest = directory / f"daemon-{self.server_port}.token"
+        dest = token_path_for_port(self.server_port)
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         temp = dest.with_suffix("." + secrets.token_hex(8))
         with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
             stream.write(self.token)
         temp.replace(dest)
+
+    def remove_token(self) -> None:
+        dest = token_path_for_port(self.server_port)
+        try:
+            if dest.is_file() and dest.read_text(encoding="utf-8") == self.token:
+                dest.unlink()
+        except OSError:
+            pass
 
 
 class AgentHotkeyRequestHandler(BaseHTTPRequestHandler):
@@ -213,9 +243,73 @@ def create_daemon_server(
     return AgentHotkeyHTTPServer((bind_host, config.port), engine=engine, config=config)
 
 
-def serve_forever(config: AgentHotkeyConfig) -> None:
+def stop_daemon(host: str = "127.0.0.1", port: int = 18765, timeout_s: float = 3.0) -> tuple[bool, str]:
+    bind_host = host if host in LOOPBACK_HOSTS else "127.0.0.1"
+    dest = token_path_for_port(port)
+    try:
+        token = dest.read_text(encoding="utf-8").strip()
+    except OSError:
+        token = ""
+
+    if not re.fullmatch(r"[a-f0-9]{64}", token):
+        if _is_port_actively_listening(bind_host, port):
+            return (
+                False,
+                f"No valid token file found for port {port}, but a process is listening on {bind_host}:{port}. "
+                f"It may be an older AgentHotkey daemon or another app. "
+                f"Inspect with: netstat -ano | findstr :{port}",
+            )
+        return False, f"No AgentHotkey daemon appears to be running on {bind_host}:{port}."
+
+    conn = http.client.HTTPConnection(bind_host, port, timeout=timeout_s)
+    try:
+        conn.request(
+            "POST",
+            "/v1/shutdown",
+            body=b"{}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        if resp.status == HTTPStatus.OK:
+            return True, f"Stopped AgentHotkey daemon on {bind_host}:{port}."
+        return False, f"Daemon on {bind_host}:{port} rejected shutdown (HTTP {resp.status})."
+    except OSError as exc:
+        return False, f"Could not connect to AgentHotkey daemon on {bind_host}:{port}: {exc}"
+    finally:
+        conn.close()
+
+
+def serve_forever(config: AgentHotkeyConfig) -> int:
     LOGGER.info("DPI awareness: %s", enable_dpi_awareness())
-    server = create_daemon_server(config)
+    try:
+        server = create_daemon_server(config)
+    except OSError as exc:
+        if _is_addr_in_use(exc):
+            bind_host = config.host if config.host in LOOPBACK_HOSTS else "127.0.0.1"
+            if _is_port_actively_listening(bind_host, config.port):
+                LOGGER.error(
+                    "Cannot bind http://%s:%d because another process is already listening on that port "
+                    "(likely an existing AgentHotkey daemon). Stop it with 'python -m agenthotkey stop --port %d', "
+                    "check 'netstat -ano | findstr :%d', or start on another port with '--port <port>'.",
+                    bind_host,
+                    config.port,
+                    config.port,
+                    config.port,
+                )
+            else:
+                LOGGER.error(
+                    "Cannot bind http://%s:%d because the port is temporarily busy (likely in TIME_WAIT "
+                    "after a recent shutdown). Wait a few seconds and retry, or pass '--port <port>'.",
+                    bind_host,
+                    config.port,
+                )
+            return 1
+        raise
+
     server.publish_token()
     host, port = server.server_address[:2]
     LOGGER.info(
@@ -233,4 +327,6 @@ def serve_forever(config: AgentHotkeyConfig) -> None:
         LOGGER.info("AgentHotkey daemon stopped.")
     finally:
         server.engine.cancel()
+        server.remove_token()
         server.server_close()
+    return 0
