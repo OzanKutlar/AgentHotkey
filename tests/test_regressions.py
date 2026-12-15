@@ -48,10 +48,16 @@ def test_invalid_batch_never_dispatched():
 
 
 def test_tool_failure_ends_batch():
-    engine = scripted({"tool_calls": [call(), call(cid="two")]})
+    engine = scripted({"tool_calls": [call(), call(cid="two")]}, {"content": "recovered"})
     engine.toolbox.dispatch.return_value = {"ok": False, "error": "failed"}
-    assert engine.run_turn("step").status == "tool_error"
+    result = engine.run_turn("step")
+    assert result.status == "completed"
+    assert result.reply == "recovered"
     assert engine.toolbox.dispatch.call_count == 1
+    second_call_messages = engine._request_chat_completion.call_args_list[1].args[0].messages
+    tool_msgs = [m for m in second_call_messages if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["one", "two"]
+    assert json.loads(tool_msgs[1]["content"])["skipped"] is True
 
 
 def test_pending_turn_is_exclusive_and_retains_budget():

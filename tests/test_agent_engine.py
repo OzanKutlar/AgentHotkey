@@ -168,3 +168,75 @@ def test_system_prompt_includes_core_navigation_and_script_rules() -> None:
         "ONLY the exact requested value",
     ):
         assert needle in SYSTEM_PROMPT
+
+
+def test_agent_loop_recovers_from_no_screenshot_error() -> None:
+    class RecoverableToolbox(FakeToolbox):
+        def __init__(self) -> None:
+            super().__init__()
+            self.has_screenshot = False
+
+        def dispatch(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if tool_name == "click_element" and not self.has_screenshot:
+                self.calls.append((tool_name, arguments))
+                return {
+                    "ok": False,
+                    "reason": "no_screenshot",
+                    "message": "No screenshot available to map box_2d; call inspect_screen first.",
+                }
+            if tool_name == "inspect_screen":
+                self.has_screenshot = True
+            return super().dispatch(tool_name, arguments)
+
+    toolbox = RecoverableToolbox()
+    engine = ScriptedAgentEngine(
+        config=AgentHotkeyConfig(auto_approve="ui"),
+        toolbox=toolbox,
+        replies=[
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "click_element", "arguments": json.dumps({"box_2d": [10, 10, 20, 20]})}}
+                ],
+            },
+            {
+                "content": "",
+                "tool_calls": [{"id": "c2", "function": {"name": "inspect_screen", "arguments": "{}"}}],
+            },
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "c3", "function": {"name": "click_element", "arguments": json.dumps({"box_2d": [10, 10, 20, 20]})}}
+                ],
+            },
+            {"content": "Clicked after inspecting screen."},
+        ],
+    )
+    res = engine.run_turn("Click the typing area")
+    assert res.status == "completed"
+    assert res.reply == "Clicked after inspecting screen."
+    assert [name for name, _ in toolbox.calls] == ["click_element", "inspect_screen", "click_element"]
+
+
+def test_agent_loop_aborts_on_observation_failed() -> None:
+    class BlindAfterClickToolbox(FakeToolbox):
+        def dispatch(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            self.calls.append((tool_name, arguments))
+            return {"ok": True, "clicked": True, "observation_failed": True, "error": "capture failed"}
+
+    toolbox = BlindAfterClickToolbox()
+    engine = ScriptedAgentEngine(
+        config=AgentHotkeyConfig(auto_approve="ui"),
+        toolbox=toolbox,
+        replies=[
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "click_element", "arguments": json.dumps({"element_id": "e1"})}}
+                ],
+            },
+        ],
+    )
+    res = engine.run_turn("Click button")
+    assert res.status == "observation_failed"
+    assert "Verify manually" in res.reply

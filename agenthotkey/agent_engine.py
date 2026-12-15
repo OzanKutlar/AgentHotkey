@@ -69,7 +69,7 @@ SYSTEM_PROMPT = (
     "`element_id` from the latest snapshot. For icons, buttons, checkboxes, or empty input/typing "
     "areas that have no OCR text, pass `box_2d` [y1, x1, y2, x2] normalized to 0-1000 (top-left "
     "origin, y first) measured on the latest screenshot along with a short `label`. "
-    "Do not batch dependent actions. A failed tool ends the turn.\n"
+    "Do not batch dependent actions. A failed tool stops the remaining calls in the batch; read the error and recover.\n"
     "4. SCROLLING & HOVERING: The mouse wheel scrolls whatever panel is under the cursor. To "
     "scroll a sidebar, chat list, dropdown, or inner pane instead of the main content, AIM "
     "`scroll` at it using an `element_id` inside that panel or its `box_2d`. Use `move_mouse` "
@@ -842,11 +842,26 @@ class AgentEngine:
             check()
             session.messages.append({"role": "tool", "tool_call_id": call["id"], "name": name,
                                      "content": json.dumps(output)})
-            if output.get("ok") is not True or output.get("observation_failed"):
-                observed = output.get("observation_failed")
-                detail = "Action dispatched, observation failed. Verify manually before retrying." if observed else (
-                    output.get("error") or output.get("message") or output.get("reason") or "Tool failed")
-                return self._build_result(session, "observation_failed" if observed else "tool_error", str(detail))
+            if output.get("observation_failed"):
+                return self._build_result(
+                    session,
+                    "observation_failed",
+                    "Action dispatched, observation failed. Verify manually before retrying.",
+                )
+            if output.get("ok") is not True:
+                for skipped in calls[i + 1 :]:
+                    skipped_name = skipped["function"]["name"]
+                    session.messages.append({
+                        "role": "tool",
+                        "tool_call_id": skipped["id"],
+                        "name": skipped_name,
+                        "content": json.dumps({
+                            "ok": False,
+                            "skipped": True,
+                            "reason": "previous_tool_failed",
+                        }),
+                    })
+                return None
         return None
 
     def _execute_tool(self, session: AgentSession, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
