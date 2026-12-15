@@ -123,16 +123,16 @@ Agent(prompt, opts := "") {
             state.session_id := data["session_id"]
         }
         reply := data.HasKey("reply") ? data["reply"] : ""
-        state.last_result := {
-            ok: true,
-            status: data.HasKey("status") ? data["status"] : "completed",
-            reply: reply,
-            error: "",
-            session_id: data.HasKey("session_id") ? data["session_id"] : "",
-            tool_calls: data.HasKey("tool_calls") ? data["tool_calls"] : [],
-            thinking: data.HasKey("thinking") ? data["thinking"] : "",
-            http_status: httpRes.status
-        }
+        res := {}
+        res.ok := true
+        res.status := data.HasKey("status") ? data["status"] : "completed"
+        res.reply := reply
+        res.error := ""
+        res.session_id := data.HasKey("session_id") ? data["session_id"] : ""
+        res.tool_calls := data.HasKey("tool_calls") ? data["tool_calls"] : []
+        res.thinking := data.HasKey("thinking") ? data["thinking"] : ""
+        res.http_status := httpRes.status
+        state.last_result := res
         return reply
     } catch e {
         Agent__ClearTrayTip(cfg)
@@ -204,28 +204,28 @@ Agent__State() {
         EnvGet, envLlmUrl, AGENTHOTKEY_LLM_URL
         EnvGet, envModel, AGENTHOTKEY_LLM_MODEL
         EnvGet, envApprove, AGENTHOTKEY_AUTO_APPROVE
-        state := {
-            session_id: "",
-            cancel_requested: false,
-            last_result: {ok: false, status: "idle", reply: "", error: "", session_id: "", tool_calls: [], thinking: "", http_status: 0},
-            config: {
-                daemon_url: "http://127.0.0.1:" . port,
-                auto_start: true,
-                approve: (envApprove != "") ? envApprove : "ui",
-                on_confirm: "ask",
-                on_error: "throw",
-                keep_session: false,
-                timeout_s: 120,
-                show_tray_tip: true,
-                window: "",
-                session_id: "",
-                llm_url: envLlmUrl,
-                model: envModel,
-                api_key: "",
-                repo_dir: Agent__DetectRepoDir(),
-                python_exe: "pythonw.exe"
-            }
-        }
+        cfg := {}
+        cfg.daemon_url := "http://127.0.0.1:" . port
+        cfg.auto_start := true
+        cfg.approve := (envApprove != "") ? envApprove : "ui"
+        cfg.on_confirm := "ask"
+        cfg.on_error := "throw"
+        cfg.keep_session := false
+        cfg.timeout_s := 120
+        cfg.show_tray_tip := true
+        cfg.window := ""
+        cfg.session_id := ""
+        cfg.llm_url := envLlmUrl
+        cfg.model := envModel
+        cfg.api_key := ""
+        cfg.repo_dir := Agent__DetectRepoDir()
+        cfg.python_exe := "pythonw.exe"
+
+        state := {}
+        state.session_id := ""
+        state.cancel_requested := false
+        state.last_result := {ok: false, status: "idle", reply: "", error: "", session_id: "", tool_calls: [], thinking: "", http_status: 0}
+        state.config := cfg
     }
     return state
 }
@@ -309,16 +309,16 @@ Agent__EnsureDaemon(cfg, ByRef errOut) {
 }
 
 Agent__HandleError(cfg, state, errMsg, httpStatus) {
-    state.last_result := {
-        ok: false,
-        status: "error",
-        reply: "",
-        error: errMsg,
-        session_id: state.session_id,
-        tool_calls: [],
-        thinking: "",
-        http_status: httpStatus
-    }
+    res := {}
+    res.ok := false
+    res.status := "error"
+    res.reply := ""
+    res.error := errMsg
+    res.session_id := state.session_id
+    res.tool_calls := []
+    res.thinking := ""
+    res.http_status := httpStatus
+    state.last_result := res
     if (cfg.on_error = "return") {
         return ""
     }
