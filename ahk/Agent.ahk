@@ -810,13 +810,15 @@ Agent__JsonParseString(p) {
                 if (!RegExMatch(hexStr, "^[0-9A-Fa-f]{4}$"))
                     throw Exception("Invalid Unicode escape")
                 p.pos += 4
-                code := ("0x" . hexStr) + 0
+                code := Agent__HexToInt(hexStr)
                 if (code >= 0xD800 && code <= 0xDBFF && SubStr(p.src, p.pos, 2) == "\u") {
                     lowHex := SubStr(p.src, p.pos + 2, 4)
-                    lowCode := ("0x" . lowHex) + 0
-                    if (lowCode >= 0xDC00 && lowCode <= 0xDFFF) {
-                        p.pos += 6
-                        code := 0x10000 + ((code - 0xD800) << 10) + (lowCode - 0xDC00)
+                    if (RegExMatch(lowHex, "^[0-9A-Fa-f]{4}$")) {
+                        lowCode := Agent__HexToInt(lowHex)
+                        if (lowCode >= 0xDC00 && lowCode <= 0xDFFF) {
+                            p.pos += 6
+                            code := 0x10000 + ((code - 0xD800) << 10) + (lowCode - 0xDC00)
+                        }
                     }
                 }
                 out .= Chr(code)
@@ -830,6 +832,23 @@ Agent__JsonParseString(p) {
         }
     }
     throw Exception("Unterminated string")
+}
+
+Agent__HexToInt(hexStr) {
+    val := 0
+    Loop, 4 {
+        c := Ord(SubStr(hexStr, A_Index, 1))
+        if (c >= 48 && c <= 57)
+            d := c - 48
+        else if (c >= 65 && c <= 70)
+            d := c - 55
+        else if (c >= 97 && c <= 102)
+            d := c - 87
+        else
+            throw Exception("Invalid Unicode escape")
+        val := val * 16 + d
+    }
+    return val
 }
 
 Agent__JsonParseNumber(p) {
